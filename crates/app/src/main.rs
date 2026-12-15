@@ -10,11 +10,7 @@ use scb_core::{http, Discovery, Installation};
 use serde_json::{json, Value};
 use std::{
     net::{Ipv4Addr, TcpListener},
-    os::windows::process::CommandExt,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 include!(concat!(env!("OUT_DIR"), "/payload.rs"));
@@ -73,16 +69,19 @@ fn run(args: &[String]) -> Result<()> {
         "install" | "repair" => output(installer::install(args, command == "repair")?),
         "uninstall" => output(installer::uninstall(args)?),
         "detect" => output(
-            json!({"ok":true,"candidates":installer::detect(),"skill_clients":skills::discover(Installation::load().ok().as_ref())}),
+            json!({"ok":true,"candidates":installer::detect(),"skill_clients":skills::discover(Installation::load_optional()?.as_ref())}),
         ),
-        "serve" => serve(!args.iter().any(|a| a == "--no-tray")),
+        "serve" => serve(
+            !args.iter().any(|a| a == "--no-tray"),
+            option(args, "--ready-event"),
+        ),
         "start" => {
             start()?;
             output(json!({"ok":true,"started":true}))
         }
         "stop" => {
-            std::fs::write(scb_core::data_dir().join("stopped"), b"user")?;
-            output(local("POST", "/shutdown", &json!({}))?)
+            platform::stop_server()?;
+            output(json!({"ok":true}))
         }
         "status" | "health" => output(local("GET", "/health", &json!({}))?),
         "sessions" => output(local("GET", "/sessions", &json!({}))?),
@@ -210,34 +209,57 @@ fn run(args: &[String]) -> Result<()> {
     }
 }
 fn start() -> Result<()> {
-    let _ = std::fs::remove_file(scb_core::data_dir().join("stopped"));
-    if local("GET", "/health", &json!({})).is_ok_and(|v| v["ok"] == true) {
+    match std::fs::remove_file(scb_core::data_dir().join("stopped")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let exe = match Installation::load_optional()? {
+        Some(install) => install.install_dir.join("securecrt-bridge.exe"),
+        None => std::env::current_exe()?,
+    };
+    scb_core::broker::start(&exe)?;
+    Ok(())
+}
+fn serve(show_tray: bool, ready_event: Option<&str>) -> Result<()> {
+    use windows::{
+        core::PCWSTR,
+        Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*},
+    };
+    let ready = ready_event
+        .map(|name| unsafe {
+            OpenEventW(
+                EVENT_MODIFY_STATE,
+                false,
+                PCWSTR(scb_core::w(name).as_ptr()),
+            )
+            .map(platform::Handle)
+        })
+        .transpose()?;
+    if scb_core::data_dir().join("stopped").try_exists()? {
         return Ok(());
     }
-    let exe = Installation::load()
-        .map(|i| i.install_dir.join("securecrt-bridge.exe"))
-        .unwrap_or(std::env::current_exe()?);
-    std::process::Command::new(exe)
-        .arg("serve")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x08000000)
-        .spawn()?;
-    for _ in 0..30 {
-        if local("GET", "/health", &json!({})).is_ok_and(|v| v["ok"] == true) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    bail!("Service did not become reachable; run doctor")
-}
-fn serve(show_tray: bool) -> Result<()> {
     let Some(_mutex) = platform::singleton()? else {
+        anyhow::ensure!(
+            local("GET", "/health", &json!({}))?["ok"] == true,
+            "Existing service is not ready"
+        );
+        if let Some(ready) = ready {
+            unsafe {
+                SetEvent(ready.0)?;
+            }
+        }
         return Ok(());
     };
     platform::private_directory(&scb_core::data_dir())?;
-    let _ = std::fs::remove_file(scb_core::data_dir().join("stopped"));
+    let preferences = scb_core::data_dir().join("preferences.json");
+    let mut state = scb_core::broker::State::default();
+    if let Some(value) = scb_core::load_optional_json::<Value>(&preferences)? {
+        state.paused = value["paused"]
+            .as_bool()
+            .context("Invalid pause preference")?;
+    }
+    state.persist_preferences_at(preferences);
     let listener = (18765..18800)
         .find_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
         .context("No available loopback port")?;
@@ -248,33 +270,52 @@ fn serve(show_tray: bool) -> Result<()> {
         epoch: scb_core::id(),
         pid: std::process::id(),
     };
-    scb_core::save_json(&scb_core::data_dir().join("connection.json"), &cfg)?;
-    let mut state = scb_core::broker::State::default();
-    state.persist_preferences_at(scb_core::data_dir().join("preferences.json"));
-    if let Ok(p) = scb_core::load_json::<Value>(&scb_core::data_dir().join("preferences.json")) {
-        state.paused = p["paused"] == true;
-    }
     let shared = Arc::new(Mutex::new(state));
-    let stop = Arc::new(AtomicBool::new(false));
     let server_state = shared.clone();
-    let server_stop = stop.clone();
     let saved = cfg.clone();
-    let server = std::thread::spawn(move || {
-        let r = scb_core::broker::serve(listener, cfg, server_state, server_stop.clone());
-        server_stop.store(true, Ordering::Relaxed);
-        r
-    });
-    if show_tray {
-        tray::run(shared.clone(), stop.clone())?;
-        stop.store(true, Ordering::Relaxed);
+    // PostThreadMessage requires an existing message queue, even before the tray window opens.
+    let ui_thread = unsafe {
+        let mut message = MSG::default();
+        if show_tray {
+            let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+        }
+        GetCurrentThreadId()
+    };
+    scb_core::save_json(&scb_core::data_dir().join("connection.json"), &cfg)?;
+    unsafe {
+        ReleaseMutex(_mutex.0)?;
     }
-    let result = server
-        .join()
-        .map_err(|_| anyhow::anyhow!("Server thread failed"))?;
-    scb_core::save_json(
-        &scb_core::data_dir().join("preferences.json"),
-        &json!({"paused":shared.lock().unwrap_or_else(|e|e.into_inner()).paused}),
-    )?;
+    let result = (|| -> Result<()> {
+        if let Some(ready) = ready {
+            unsafe {
+                SetEvent(ready.0)?;
+            }
+        }
+        let server = std::thread::spawn(move || {
+            let result = scb_core::broker::serve(listener, cfg, server_state);
+            if show_tray {
+                unsafe {
+                    let _ = PostThreadMessageW(ui_thread, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+            }
+            result
+        });
+        let tray_result = if show_tray {
+            tray::run(shared.clone(), saved.clone())
+        } else {
+            Ok(())
+        };
+        if show_tray {
+            // A tray setup error or external close must also release the listener.
+            shared.lock().unwrap_or_else(|e| e.into_inner()).shutdown = true;
+            let _ = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, saved.port));
+        }
+        let server_result = server
+            .join()
+            .map_err(|_| anyhow::anyhow!("Server thread failed"))?;
+        tray_result?;
+        server_result
+    })();
     if Discovery::load().is_ok_and(|d| d.epoch == saved.epoch) {
         let _ = std::fs::remove_file(scb_core::data_dir().join("connection.json"));
     }

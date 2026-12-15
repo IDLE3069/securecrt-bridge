@@ -1,13 +1,16 @@
 //! Bounded read-only diagnostics. No Send/Connect/Disconnect and no global state.
-use crate::dispatch::{string, Dispatch};
+use crate::{
+    diagnostics::summary,
+    dispatch::{string, Dispatch},
+};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{io::Write, path::Path, time::Instant};
 use windows::{
-    core::{w, Interface},
+    core::{w, Interface, PCWSTR},
     Win32::System::{
         Com::IDispatch,
-        Diagnostics::Debug::ActiveScript::{IActiveScriptSite, SCRIPTINFO_IUNKNOWN},
+        Diagnostics::Debug::ActiveScript::{IActiveScript, IActiveScriptSite, SCRIPTINFO_IUNKNOWN},
     },
 };
 
@@ -43,9 +46,9 @@ fn network_check(discovery: &scb_core::Discovery, worker: bool) -> Value {
         }
         Ok(())
     })();
-    json!({"ok":outcome.is_ok(),"completed":completed,"elapsed_ms":began.elapsed().as_millis()as u64,"error":outcome.err().map(|e|format!("{e:#}"))})
+    json!({"ok":outcome.is_ok(),"completed":completed,"elapsed_ms":began.elapsed().as_millis()as u64,"error":outcome.as_ref().err().map(summary)})
 }
-pub fn run(site: &IActiveScriptSite, meta: &Value) -> Result<()> {
+pub fn run(site: &IActiveScriptSite, meta: &Value, engine: &IActiveScript) -> Result<()> {
     let root = Path::new(
         meta["report_dir"]
             .as_str()
@@ -54,6 +57,9 @@ pub fn run(site: &IActiveScriptSite, meta: &Value) -> Result<()> {
     trace(root, "entered")?;
     let mut result = json!({"ok":false,"remote_commands_sent":0});
     let outcome = (|| -> Result<()> {
+        trace(root, "get_global_script_dispatch")?;
+        let globals = unsafe { engine.GetScriptDispatch(PCWSTR::null()) }?;
+        result["global_dispatch_ok"] = (unsafe { globals.GetTypeInfoCount() }? == 0).into();
         trace(root, "get_crt")?;
         let mut unk = None;
         unsafe {
@@ -94,8 +100,8 @@ pub fn run(site: &IActiveScriptSite, meta: &Value) -> Result<()> {
         let began = Instant::now();
         result["host_thread_health"] =
             match scb_core::http::call(&discovery, "GET", "/health", &json!({})) {
-                Ok(v) => v,
-                Err(e) => json!({"ok":false,"error":format!("{e:#}")}),
+                Ok(v) => json!({"ok":v["ok"] == true}),
+                Err(e) => json!({"ok":false,"error":summary(&e)}),
             };
         result["host_thread_health_ms"] = (began.elapsed().as_millis() as u64).into();
         trace(root, "crt_sleep_100")?;
@@ -157,7 +163,8 @@ pub fn run(site: &IActiveScriptSite, meta: &Value) -> Result<()> {
             result["async_display_updates"] = async_updates.into();
             result["connected_after"] = session.boolean("Connected")?.into();
         }
-        result["checks_passed"] = (result["host_thread_health"]["ok"] == true
+        result["checks_passed"] = (result["global_dispatch_ok"] == true
+            && result["host_thread_health"]["ok"] == true
             && result["host_requests"]["ok"] == true
             && result["worker_requests"]["ok"] == true
             && (meta["test"] != "logon"
@@ -168,7 +175,7 @@ pub fn run(site: &IActiveScriptSite, meta: &Value) -> Result<()> {
         Ok(())
     })();
     if let Err(e) = outcome {
-        result["error"] = format!("{e:#}").into();
+        result["error"] = summary(&e).into();
     }
     trace(root, "writing_report")?;
     scb_core::save_json(&root.join("probe-report.json"), &result)?;

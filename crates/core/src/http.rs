@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddrV4, TcpStream},
     time::Duration,
 };
@@ -17,6 +17,7 @@ pub struct Message {
     pub body: Vec<u8>,
 }
 pub fn read(stream: &mut impl Read) -> Result<Message> {
+    let mut stream = BufReader::new(stream);
     let mut all = Vec::new();
     let mut byte = [0];
     while !all.ends_with(b"\r\n\r\n") {
@@ -62,6 +63,24 @@ pub fn respond(stream: &mut TcpStream, status: u16, value: &Value) -> Result<()>
     stream.write_all(&body)?;
     Ok(())
 }
+// Error contexts must be safe to include in a diagnostic summary. A request
+// path can contain an identifier, so retain only the transport phase.
+#[derive(Debug)]
+pub enum RequestPhase {
+    Connect,
+    Send,
+    Read,
+}
+impl std::fmt::Display for RequestPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Connect => "connect (500 ms)",
+            Self::Send => "send request (2 s)",
+            Self::Read => "read response (2 s)",
+        })
+    }
+}
+
 pub fn call(cfg: &Discovery, method: &str, path: &str, data: &Value) -> Result<Value> {
     if !matches!(method, "GET" | "POST")
         || !path.starts_with('/')
@@ -70,7 +89,8 @@ pub fn call(cfg: &Discovery, method: &str, path: &str, data: &Value) -> Result<V
         bail!("Invalid local request");
     }
     let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, cfg.port);
-    let mut stream = TcpStream::connect_timeout(&addr.into(), Duration::from_millis(500))?;
+    let mut stream = TcpStream::connect_timeout(&addr.into(), Duration::from_millis(500))
+        .context(RequestPhase::Connect)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let body = if method == "GET" {
@@ -78,9 +98,10 @@ pub fn call(cfg: &Discovery, method: &str, path: &str, data: &Value) -> Result<V
     } else {
         serde_json::to_vec(data)?
     };
-    write!(stream,"{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",method,path,cfg.port,cfg.token,body.len())?;
-    stream.write_all(&body)?;
-    let response = read(&mut stream)?;
+    write!(stream,"{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",method,path,cfg.port,cfg.token,body.len())
+        .and_then(|_| stream.write_all(&body))
+        .context(RequestPhase::Send)?;
+    let response = read(&mut stream).context(RequestPhase::Read)?;
     let status: u16 = response
         .first
         .split_whitespace()
@@ -96,6 +117,43 @@ pub fn call(cfg: &Discovery, method: &str, path: &str, data: &Value) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timeout_identifies_only_the_request_phase() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let cfg = Discovery {
+            version: crate::VERSION.into(),
+            port: listener.local_addr().unwrap().port(),
+            token: "PRIVATE_FIXTURE_TOKEN".into(),
+            epoch: crate::id(),
+            pid: std::process::id(),
+        };
+        let (release, blocked) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read(&mut stream).unwrap();
+            assert_eq!(request.first, "POST /actor/poll HTTP/1.1");
+            blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        let error = call(
+            &cfg,
+            "POST",
+            "/actor/poll",
+            &serde_json::json!({"screen":"PRIVATE_FIXTURE_SCREEN"}),
+        )
+        .unwrap_err();
+        release.send(()).unwrap();
+        server.join().unwrap();
+        assert!(matches!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("read response (2 s)") && !detail.contains("/actor/poll"),
+            "{detail}"
+        );
+        assert!(!detail.contains("PRIVATE_FIXTURE"), "{detail}");
+    }
     #[test]
     fn rejects_ambiguous_framing() {
         assert!(read(

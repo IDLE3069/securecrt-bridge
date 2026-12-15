@@ -1,10 +1,7 @@
 use anyhow::Result;
-use scb_core::{broker::Shared, w};
+use scb_core::{broker::Shared, http, w, Discovery};
 use serde_json::json;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, OnceLock,
-};
+use std::sync::OnceLock;
 use windows::{
     core::PCWSTR,
     Win32::{
@@ -15,13 +12,13 @@ use windows::{
 };
 struct Context {
     state: Shared,
-    stop: Arc<AtomicBool>,
+    connection: Discovery,
 }
 static CTX: OnceLock<Context> = OnceLock::new();
 const CALLBACK: u32 = WM_APP + 21;
-pub fn run(state: Shared, stop: Arc<AtomicBool>) -> Result<()> {
+pub fn run(state: Shared, connection: Discovery) -> Result<()> {
     unsafe {
-        let _ = CTX.set(Context { state, stop });
+        let _ = CTX.set(Context { state, connection });
         let instance = GetModuleHandleW(None)?;
         let name = w("SecureCRTBridgeTray");
         let wc = WNDCLASSW {
@@ -56,26 +53,34 @@ pub fn run(state: Shared, stop: Arc<AtomicBool>) -> Result<()> {
         };
         let tip = w("SecureCRT Bridge — 右键暂停或退出");
         icon.szTip[..tip.len()].copy_from_slice(&tip);
-        let _ = Shell_NotifyIconW(NIM_ADD, &icon);
-        SetTimer(Some(hwnd), 1, 500, None);
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        let result = (|| -> Result<()> {
+            anyhow::ensure!(
+                Shell_NotifyIconW(NIM_ADD, &icon).as_bool(),
+                "Cannot create tray icon"
+            );
+            let mut msg = MSG::default();
+            loop {
+                let status = GetMessageW(&mut msg, None, 0, 0).0;
+                if status == 0 {
+                    break;
+                }
+                if status < 0 {
+                    return Err(windows::core::Error::from_thread().into());
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            Ok(())
+        })();
         let _ = Shell_NotifyIconW(NIM_DELETE, &icon);
         let _ = DestroyWindow(hwnd);
-        Ok(())
+        result
     }
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some(ctx) = CTX.get() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
-    if msg == WM_TIMER && ctx.stop.load(Ordering::Relaxed) {
-        PostQuitMessage(0);
-        return LRESULT(0);
-    }
     if msg == CALLBACK && (lp.0 as u32 == WM_RBUTTONUP || lp.0 as u32 == WM_LBUTTONUP) {
         if let Ok(menu) = CreatePopupMenu() {
             let snapshot = ctx
@@ -131,12 +136,33 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             )
             .0 as usize;
             let _ = DestroyMenu(menu);
-            match selected{
-                1=>{let result=ctx.state.lock().unwrap_or_else(|e|e.into_inner()).request("POST","/pause",json!({"paused":!paused})).1;if result["ok"]!=true{crate::platform::message("无法保存暂停设置，请检查运行目录的写入权限。",true);}}
-                2=>crate::platform::message(&format!("SecureCRT Bridge {}\n{} 个已接入会话\n状态：{}\n\n本地接口只接受带令牌的本机请求。\n暂停会取消尚未发送的命令；已发送的命令请在终端按 Ctrl+C 中断。",scb_core::VERSION,sessions.len(),if paused{"暂停"}else{"运行"}),false),
-                3=>{let _=std::fs::write(scb_core::data_dir().join("stopped"),b"user");ctx.stop.store(true,Ordering::Relaxed);PostQuitMessage(0);}
-                n if n>=100&&n<100+sessions.len()=>{let s=&sessions[n-100];if let Some(id)=s["id"].as_str(){ctx.state.lock().unwrap_or_else(|e|e.into_inner()).request("POST",&format!("/sessions/{id}/pause"),json!({"paused":s["paused"]!=true}));}}
-                _=>{}
+            match selected {
+                1 => {
+                    let result = ctx.state.lock().unwrap_or_else(|e| e.into_inner())
+                        .request("POST", "/pause", json!({"paused":!paused})).1;
+                    if result["ok"] != true {
+                        crate::platform::message("无法保存暂停设置，请检查运行目录的写入权限。", true);
+                    }
+                }
+                2 => crate::platform::message(&format!(
+                    "SecureCRT Bridge {}\n{} 个已接入会话\n状态：{}\n\n本地接口只接受带令牌的本机请求。\n暂停会取消尚未发送的命令；已发送的命令请在终端按 Ctrl+C 中断。",
+                    scb_core::VERSION, sessions.len(), if paused { "暂停" } else { "运行" }
+                ), false),
+                3 => {
+                    match http::call(&ctx.connection, "POST", "/shutdown", &json!({})) {
+                        Ok(reply) if reply["ok"] == true => {},
+                        Ok(_) => crate::platform::message("无法保存退出状态，请检查运行目录的写入权限。", true),
+                        Err(error) => crate::platform::message(&format!("退出服务失败：{error:#}"), true),
+                    }
+                }
+                n if n >= 100 && n < 100 + sessions.len() => {
+                    let session = &sessions[n - 100];
+                    if let Some(id) = session["id"].as_str() {
+                        ctx.state.lock().unwrap_or_else(|e| e.into_inner())
+                            .request("POST", &format!("/sessions/{id}/pause"), json!({"paused":session["paused"]!=true}));
+                    }
+                }
+                _ => {}
             }
         }
         return LRESULT(0);

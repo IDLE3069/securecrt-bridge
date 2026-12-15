@@ -4,17 +4,20 @@ SecureCRT Bridge
 安装前请关闭 SecureCRT。已有版本显示升级／卸载选择页。
 可自动检测路径，也可浏览选择程序目录、SecureCRT.exe 及包含 Sessions 的配置目录。
 点击安装后显示进度和详细日志；失败原因以中文展示。
-程序支持 Windows x64 / SecureCRT x64，保留原 SecureCRT 和齐治客户端。
-安装后从齐治点击 SSH 或重新连接 SecureCRT，会话通过登录脚本自动接入。
+程序支持 Windows x64 / SecureCRT x64，不包含 SecureCRT 或堡垒机客户端。
+安装后重新连接 SecureCRT，会话通过登录脚本自动接入。
 窗口不需要保持前台。每个标签页有独立会话 ID，可分别操作多个 SSH 会话；
 同一会话的 AI 写入串行处理，不同会话可以并行。
 本地服务随 Windows 登录启动，也可由终端接入模块启动。托盘可暂停和退出。
-退出服务后，当前标签页不会立即重启它；新建或重新连接 SSH 会再次启动。
+退出服务后，登录脚本在当前宿主调用返回后结束；新连接和 Windows 登录不会自动重新启用。
+运行 securecrt-bridge.exe start 后，再重新连接需要接入的标签页。
 退出与暂停分别处理。主动暂停会保存；普通退出不会让下次启动自动变成暂停。
+运行异常先写入 diagnostics.log，并在当前标签页后台恢复，最多重试三次；恢复成功后清零计数。
+待上报结果会保留，已发送的 SSH 命令不会重发。关闭标签页或主动退出服务立即结束恢复。
 
 本程序及接入模块由 Rust 编译，不需要安装 Python、Node 或其他运行库。
 所有 API 仅绑定 127.0.0.1，并要求令牌。数据与备份保存在用户
-AppData\Local\SecureCRTBridge；不要分享 connection.json。
+AppData\Local\SecureCRTBridge。请勿分享 connection.json、安装记录或整个诊断目录。
 
 在命令行使用：
   securecrt-session.exe SESSION_ID --owner CHAT_ID

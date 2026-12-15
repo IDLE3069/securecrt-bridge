@@ -4,12 +4,9 @@ use crate::{http, now_ms, Discovery};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{TcpListener, TcpStream},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 
@@ -19,6 +16,7 @@ pub struct State {
     pub shutdown: bool,
     sessions: BTreeMap<String, Session>,
     jobs: BTreeMap<String, Job>,
+    history: BTreeSet<(u64, String)>,
     preferences: Option<std::path::PathBuf>,
 }
 #[derive(Default)]
@@ -44,7 +42,19 @@ struct Job {
     submitted: u64,
     started: Option<u64>,
 }
+impl Session {
+    fn online(&self, jobs: &BTreeMap<String, Job>, now: u64) -> bool {
+        self.connected
+            && (now.saturating_sub(self.last_seen) < 5000
+                || self
+                    .busy
+                    .as_ref()
+                    .and_then(|id| jobs.get(id))
+                    .is_some_and(|job| job.status == "running" && now < job.deadline + 10_000))
+    }
+}
 pub type Shared = Arc<Mutex<State>>;
+const HISTORY_MS: u64 = 30 * 60 * 1000;
 fn fail(code: u16, message: &str) -> (u16, Value) {
     (code, json!({"ok":false,"error":message}))
 }
@@ -67,26 +77,24 @@ impl State {
     }
     pub fn request(&mut self, method: &str, path: &str, v: Value) -> (u16, Value) {
         let now = now_ms();
-        for job in self.jobs.values_mut() {
-            if job.status == "queued" && now > job.deadline {
-                job.status = "expired".into();
-                job.updated = now;
-            }
-            if job.status == "running" && now > job.deadline + 10_000 {
-                job.status = "unknown".into();
-                job.updated = now;
-            }
-        }
-        // Keep a small tombstone for every id during this service lifetime.
-        // Expiring output must not turn an old request into a new command.
-        for j in self.jobs.values_mut() {
-            if now.saturating_sub(j.updated) > 30 * 60 * 1000 && j.status != "unknown" {
-                j.payload = Value::Null;
-                j.result = Value::Null;
-                j.status = "history_expired".into();
-            }
-        }
         for s in self.sessions.values_mut() {
+            for id in [s.busy.as_ref(), s.interrupt.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                let job = self.jobs.get_mut(id).unwrap();
+                if (job.status == "queued" && now >= job.deadline)
+                    || (job.status == "running" && now >= job.deadline + 10_000)
+                {
+                    job.status = if job.status == "queued" {
+                        "expired"
+                    } else {
+                        "unknown"
+                    }
+                    .into();
+                    job.updated = now;
+                }
+            }
             if s.interrupt.as_ref().is_some_and(|id| {
                 self.jobs
                     .get(id)
@@ -102,18 +110,43 @@ impl State {
                 s.busy = None;
             }
         }
-        self.sessions
-            .retain(|_, s| now.saturating_sub(s.last_seen) < 24 * 60 * 60 * 1000);
+        self.sessions.retain(|_, s| {
+            s.busy.is_some()
+                || s.interrupt.is_some()
+                || (s.connected && now.saturating_sub(s.last_seen) < 24 * 60 * 60 * 1000)
+        });
+        // Retain request-id tombstones, but visit output only when its retention expires.
+        while self.history.first().is_some_and(|(due, _)| *due <= now) {
+            let (_, id) = self.history.pop_first().unwrap();
+            let job = self.jobs.get_mut(&id).unwrap();
+            if job.status == "unknown" {
+                continue;
+            }
+            let due = job.updated + HISTORY_MS;
+            if due > now {
+                self.history.insert((due, id));
+            } else {
+                job.payload = Value::Null;
+                job.result = Value::Null;
+                job.status = "history_expired".into();
+            }
+        }
         if method == "GET" && path == "/health" {
             return ok(json!({"ok":true,"version":crate::VERSION,"paused":self.paused}));
         }
         if method == "POST" && path == "/shutdown" {
             // Stopping delivery is transient; do not overwrite the user's pause
             // preference and accidentally keep every subsequent launch paused.
+            if let Some(path) = &self.preferences {
+                if std::fs::write(path.with_file_name("stopped"), b"user").is_err() {
+                    return fail(500, "Cannot save service stop state");
+                }
+            }
             self.shutdown = true;
             for job in self.jobs.values_mut() {
                 if job.status == "queued" {
                     job.status = "cancelled".into();
+                    job.updated = now;
                 }
             }
             return ok(json!({"ok":true}));
@@ -123,7 +156,7 @@ impl State {
         }
         if method == "GET" && path == "/sessions" {
             return ok(
-                json!({"ok":true,"paused":self.paused,"sessions":self.sessions.iter().map(|(id,s)|json!({"id":id,"title":s.title,"connected":s.connected&&now.saturating_sub(s.last_seen)<5000,"last_seen":s.last_seen,"paused":s.paused||self.paused,"owner":if s.lease_until>now{&s.owner}else{""},"busy":s.busy})).collect::<Vec<_>>()}),
+                json!({"ok":true,"paused":self.paused,"sessions":self.sessions.iter().filter(|(_,s)|s.online(&self.jobs,now)).map(|(id,s)|json!({"id":id,"title":s.title,"connected":true,"last_seen":s.last_seen,"paused":s.paused||self.paused,"owner":if s.lease_until>now{&s.owner}else{""},"busy":s.busy})).collect::<Vec<_>>()}),
             );
         }
         if method == "POST" && path == "/pause" {
@@ -138,6 +171,7 @@ impl State {
                 for j in self.jobs.values_mut() {
                     if j.status == "queued" {
                         j.status = "cancelled".into();
+                        j.updated = now;
                     }
                 }
             }
@@ -152,10 +186,31 @@ impl State {
                 return fail(429, "Too many sessions");
             }
             let s = self.sessions.entry(id.to_owned()).or_default();
-            s.title = field(&v, "title").chars().take(512).collect();
+            if let Some(title) = v["title"].as_str() {
+                s.title = title.chars().take(512).collect();
+            }
             s.connected = v["connected"].as_bool().unwrap_or(false);
             s.last_seen = now;
-            s.screen = field(&v, "screen").chars().take(150_000).collect();
+            if let Some(screen) = v["screen"].as_str() {
+                s.screen = screen.chars().take(150_000).collect();
+            }
+            if !s.connected {
+                for jid in [s.busy.as_ref(), s.interrupt.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let job = self.jobs.get_mut(jid).unwrap();
+                    if matches!(job.status.as_str(), "queued" | "running") {
+                        job.status = if job.status == "queued" {
+                            "cancelled"
+                        } else {
+                            "unknown"
+                        }
+                        .into();
+                        job.updated = now;
+                    }
+                }
+            }
             // An actor restarts with a new id. An unknown job holds the old session
             // busy until its actor explicitly reports a result or reconnects.
             if let Some(jid) = s.interrupt.as_ref().or(s.busy.as_ref()) {
@@ -165,12 +220,12 @@ impl State {
                         j.updated = now;
                         j.started = Some(now);
                         return ok(
-                            json!({"ok":true,"job":{"id":jid,"payload":j.payload,"deadline":j.deadline}}),
+                            json!({"ok":true,"busy":s.busy,"job":{"id":jid,"payload":j.payload,"deadline":j.deadline}}),
                         );
                     }
                 }
             }
-            return ok(json!({"ok":true,"job":null}));
+            return ok(json!({"ok":true,"busy":s.busy,"job":null}));
         }
         if method == "POST" && path == "/actor/result" {
             let jid = field(&v, "id");
@@ -190,6 +245,7 @@ impl State {
                 .into();
                 j.updated = now;
                 if j.status == "done" {
+                    self.history.insert((now + HISTORY_MS, jid.into()));
                     if let Some(s) = self.sessions.get_mut(&j.session) {
                         // A recovery keystroke finishing does not establish that
                         // the original shell is idle. Keep its hold until ack.
@@ -239,7 +295,7 @@ impl State {
         };
         if method == "GET" && action == "screen" {
             return ok(
-                json!({"ok":true,"id":id,"title":s.title,"screen":s.screen,"last_seen":s.last_seen,"connected":s.connected&&now.saturating_sub(s.last_seen)<5000}),
+                json!({"ok":true,"id":id,"title":s.title,"screen":s.screen,"last_seen":s.last_seen,"connected":s.online(&self.jobs,now)}),
             );
         }
         if method != "POST" {
@@ -255,6 +311,7 @@ impl State {
                     if let Some(j) = self.jobs.get_mut(jid) {
                         if j.status == "queued" {
                             j.status = "cancelled".into();
+                            j.updated = now;
                         }
                     }
                 }
@@ -280,6 +337,8 @@ impl State {
                 if recovery.status == "unknown" {
                     recovery.status = "acknowledged".into();
                     recovery.updated = now;
+                    self.history
+                        .insert((now + HISTORY_MS, s.interrupt.as_ref().unwrap().clone()));
                     recovery_acknowledged = true;
                 }
                 s.interrupt = None;
@@ -294,6 +353,9 @@ impl State {
                 return fail(409, "Operation has not reached an unknown outcome");
             }
             j.status = "acknowledged".into();
+            j.updated = now;
+            self.history
+                .insert((now + HISTORY_MS, s.busy.as_ref().unwrap().clone()));
             s.busy = None;
             return ok(json!({"ok":true}));
         }
@@ -308,7 +370,7 @@ impl State {
             s.owner.clear();
             return ok(json!({"ok":true}));
         }
-        if !s.connected || now.saturating_sub(s.last_seen) > 5000 {
+        if !s.online(&self.jobs, now) {
             return fail(409, "Session is offline");
         }
         if s.owner != owner && s.lease_until > now {
@@ -352,6 +414,11 @@ impl State {
             return fail(409, "Session busy; query previous request");
         }
         let command = field(&v, if action == "exec" { "command" } else { "text" });
+        if v.get(if action == "exec" { "text" } else { "command" })
+            .is_some()
+        {
+            return fail(400, "Provide only the payload for the selected operation");
+        }
         if command.len() > 32_768 || command.is_empty() {
             return fail(400, "Empty or oversized command");
         }
@@ -361,6 +428,7 @@ impl State {
         let deadline = now + v["timeout_seconds"].as_u64().unwrap_or(30).clamp(1, 300) * 1000;
         s.lease_until = s.lease_until.max(deadline + 10_000);
         s.busy = Some(request_id.into());
+        self.history.insert((now + HISTORY_MS, request_id.into()));
         self.jobs.insert(
             request_id.into(),
             Job {
@@ -378,8 +446,7 @@ impl State {
         ok(json!({"ok":true,"id":request_id,"status":"queued"}))
     }
 
-    /// Queue exactly one Ctrl+C for a named unresolved operation. This uses the
-    /// existing actor input protocol and works with already-loaded 0.1.5 DLLs.
+    /// Queue exactly one Ctrl+C for a named unresolved operation.
     fn interrupt(&mut self, id: &str, v: &Value, now: u64) -> (u16, Value) {
         let owner = field(v, "owner");
         let request_id = field(v, "request_id");
@@ -405,7 +472,7 @@ impl State {
         if self.paused || s.paused {
             return fail(409, "Bridge is paused");
         }
-        if !s.connected || now.saturating_sub(s.last_seen) > 5000 {
+        if !s.online(&self.jobs, now) {
             return fail(
                 409,
                 "Session is offline; wait for actor to finish capturing output",
@@ -431,6 +498,7 @@ impl State {
         let deadline = now + 15_000;
         s.lease_until = s.lease_until.max(deadline + 10_000);
         s.interrupt = Some(request_id.into());
+        self.history.insert((now + HISTORY_MS, request_id.into()));
         self.jobs.insert(
             request_id.into(),
             Job {
@@ -449,37 +517,82 @@ impl State {
     }
 }
 
-pub fn serve(
-    listener: TcpListener,
-    cfg: Discovery,
-    state: Shared,
-    stop: Arc<AtomicBool>,
-) -> Result<()> {
-    listener.set_nonblocking(true)?;
+#[cfg(windows)]
+pub fn start(executable: &std::path::Path) -> Result<Discovery> {
+    use anyhow::{bail, Context};
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use windows::{
+        core::PCWSTR,
+        Win32::{Foundation::*, System::Threading::*},
+    };
+    if let Some(cfg) =
+        crate::load_optional_json::<Discovery>(&crate::data_dir().join("connection.json"))?
+    {
+        match http::call(&cfg, "GET", "/health", &json!({})) {
+            Ok(value) if value["ok"] == true => return Ok(cfg),
+            Ok(_) => bail!("Broker health check rejected"),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let name = format!("Local\\SecureCRTBridgeReady-{}", crate::id());
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR(crate::w(&name).as_ptr())) }?;
+    let result = (|| -> Result<Discovery> {
+        let mut child = std::process::Command::new(executable)
+            .args(["serve", "--ready-event", &name])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()?;
+        let handles = [event, HANDLE(child.as_raw_handle())];
+        let ready = unsafe { WaitForMultipleObjects(&handles, false, 3000) };
+        if ready != WAIT_OBJECT_0 {
+            let error = if ready == WAIT_FAILED {
+                windows::core::Error::from_thread().into()
+            } else {
+                anyhow::anyhow!("Service did not start; inspect preferences and run doctor")
+            };
+            if child.try_wait()?.is_none() {
+                child.kill()?;
+                child.wait()?;
+            }
+            return Err(error);
+        }
+        Discovery::load().context("Service did not publish its connection")
+    })();
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    result
+}
+
+pub fn serve(listener: TcpListener, cfg: Discovery, state: Shared) -> Result<()> {
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    while !stop.load(Ordering::Relaxed) {
+    let address = listener.local_addr()?;
+    loop {
+        let (mut stream, peer) = listener.accept()?;
         if state.lock().unwrap_or_else(|e| e.into_inner()).shutdown {
             break;
         }
-        match listener.accept() {
-            Ok((mut stream, peer)) => {
-                if !peer.ip().is_loopback() || active.load(Ordering::Relaxed) >= 64 {
-                    continue;
-                }
-                active.fetch_add(1, Ordering::Relaxed);
-                let cfg = cfg.clone();
-                let state = state.clone();
-                let active = active.clone();
-                std::thread::spawn(move || {
-                    let _ = handle(&mut stream, &cfg, &state);
-                    active.fetch_sub(1, Ordering::Relaxed);
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            Err(e) => return Err(e.into()),
+        if !peer.ip().is_loopback() || active.load(Ordering::Relaxed) >= 64 {
+            continue;
         }
+        active.fetch_add(1, Ordering::Relaxed);
+        let cfg = cfg.clone();
+        let state = state.clone();
+        let active = active.clone();
+        std::thread::spawn(move || {
+            let _ = handle(&mut stream, &cfg, &state);
+            // Shutdown is a real request; wake the blocking accept only after its response.
+            if state.lock().unwrap_or_else(|e| e.into_inner()).shutdown {
+                let _ = TcpStream::connect(address);
+            }
+            active.fetch_sub(1, Ordering::Relaxed);
+        });
     }
     Ok(())
 }
@@ -540,6 +653,50 @@ fn handle(stream: &mut TcpStream, cfg: &Discovery, state: &Shared) -> Result<()>
 mod tests {
     use super::*;
     #[test]
+    fn actor_recovery_keeps_unknown_holds_and_accepts_duplicate_receipts() {
+        let mut state = State::default();
+        actor(&mut state);
+        state.request("POST", "/sessions/tab/claim", json!({"owner":"fixture"}));
+        state.request(
+            "POST",
+            "/sessions/tab/exec",
+            json!({"owner":"fixture","request_id":"job","command":"pwd"}),
+        );
+        let poll = json!({"id":"tab","connected":true});
+        let delivered = state.request("POST", "/actor/poll", poll.clone()).1;
+        assert_eq!(delivered["job"]["id"], "job");
+        assert_eq!(delivered["busy"], "job");
+        let lost = state.request("POST", "/actor/poll", poll.clone()).1;
+        assert!(lost["job"].is_null());
+        assert_eq!(lost["busy"], "job");
+        let result = json!({"id":"job","session":"tab","result":{"outcome":"unknown"}});
+        for _ in 0..2 {
+            assert_eq!(
+                state.request("POST", "/actor/result", result.clone()).1["ok"],
+                true
+            );
+        }
+        assert_eq!(
+            state.request("POST", "/actor/poll", poll.clone()).1["busy"],
+            "job"
+        );
+        let completed =
+            json!({"id":"job","session":"tab","result":{"outcome":"completed","exit_code":0}});
+        for _ in 0..2 {
+            assert_eq!(
+                state.request("POST", "/actor/result", completed.clone()).1["ok"],
+                true
+            );
+        }
+        let idle = state.request("POST", "/actor/poll", poll).1;
+        assert!(idle["busy"].is_null());
+        assert!(idle["job"].is_null());
+        assert_eq!(
+            state.request("GET", "/jobs/job", json!({})).1["result"],
+            completed["result"]
+        );
+    }
+    #[test]
     fn accepted_connection_waits_for_fragmented_request() {
         use std::io::Write;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -551,16 +708,9 @@ mod tests {
             epoch: crate::id(),
             pid: std::process::id(),
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        let server_stop = stop.clone();
         let server_cfg = cfg.clone();
         let server = std::thread::spawn(move || {
-            serve(
-                listener,
-                server_cfg,
-                Arc::new(Mutex::new(State::default())),
-                server_stop,
-            )
+            serve(listener, server_cfg, Arc::new(Mutex::new(State::default())))
         });
         let result = (|| -> Result<serde_json::Value> {
             let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
@@ -575,7 +725,10 @@ mod tests {
             let reply = http::read(&mut stream)?;
             Ok(serde_json::from_slice(&reply.body)?)
         })();
-        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            http::call(&cfg, "POST", "/shutdown", &json!({})).unwrap()["ok"],
+            true
+        );
         server.join().unwrap().unwrap();
         assert_eq!(result.unwrap()["ok"], true);
     }
@@ -743,22 +896,18 @@ mod tests {
             epoch: crate::id(),
             pid: std::process::id(),
         };
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
         let worker_d = d.clone();
         let worker = std::thread::spawn(move || {
-            serve(
-                listener,
-                worker_d,
-                Arc::new(Mutex::new(State::default())),
-                worker_stop,
-            )
+            serve(listener, worker_d, Arc::new(Mutex::new(State::default())))
         });
         let good = http::call(&d, "GET", "/health", &json!({}));
         let mut bad = d.clone();
         bad.token = "wrong".into();
         let rejected = http::call(&bad, "GET", "/health", &json!({}));
-        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            http::call(&d, "POST", "/shutdown", &json!({})).unwrap()["ok"],
+            true
+        );
         worker.join().unwrap().unwrap();
         assert_eq!(good.unwrap()["ok"], true);
         assert_eq!(rejected.unwrap()["http_status"], 401);
@@ -943,5 +1092,151 @@ mod tests {
         );
         assert_eq!(s.jobs["recovery"].status, "acknowledged");
         assert_eq!(s.jobs["original"].status, "acknowledged");
+    }
+    #[test]
+    fn disconnected_sessions_are_hidden_and_queued_input_is_cancelled() {
+        let mut state = State::default();
+        actor(&mut state);
+        state.request("POST", "/sessions/tab/claim", json!({"owner":"one"}));
+        state.request(
+            "POST",
+            "/sessions/tab/input",
+            json!({"owner":"one","request_id":"queued","text":"input"}),
+        );
+        state.request("POST", "/actor/poll", json!({"id":"tab","connected":false}));
+        assert_eq!(
+            state.request("GET", "/jobs/queued", json!({})).1["status"],
+            "cancelled"
+        );
+        assert!(state.request("GET", "/sessions", json!({})).1["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(!state.sessions.contains_key("tab"));
+        actor(&mut state);
+        assert!(state
+            .request("POST", "/actor/poll", json!({"id":"tab","connected":true}))
+            .1["job"]
+            .is_null());
+    }
+    #[test]
+    fn disconnected_running_job_keeps_unknown_hold_beyond_history_retention() {
+        let mut state = unresolved();
+        state.jobs.get_mut("original").unwrap().status = "running".into();
+        state.request("POST", "/actor/poll", json!({"id":"tab","connected":false}));
+        state.sessions.get_mut("tab").unwrap().last_seen = 0;
+        state.jobs.get_mut("original").unwrap().updated = 0;
+        state.history.clear();
+        state.history.insert((0, "original".into()));
+        assert!(state.request("GET", "/sessions", json!({})).1["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            state.request("GET", "/jobs/original", json!({})).1["status"],
+            "unknown"
+        );
+        actor(&mut state);
+        assert_eq!(
+            state
+                .request("POST", "/sessions/tab/claim", json!({"owner":"two"}))
+                .0,
+            409
+        );
+        assert_eq!(
+            state
+                .request("POST", "/sessions/tab/acknowledge", json!({"owner":"one"}))
+                .0,
+            200
+        );
+        assert!(!state.history.is_empty());
+    }
+    #[test]
+    fn active_command_remains_visible_between_host_polls() {
+        let mut state = unresolved();
+        state.jobs.get_mut("original").unwrap().status = "running".into();
+        state.sessions.get_mut("tab").unwrap().last_seen = now_ms() - 6000;
+        assert_eq!(
+            state.request("GET", "/sessions", json!({})).1["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            state.request("GET", "/sessions/tab/screen", json!({})).1["connected"],
+            true
+        );
+    }
+    #[test]
+    fn history_expiration_never_allows_request_id_reuse() {
+        let mut state = unresolved();
+        state.request(
+            "POST",
+            "/actor/result",
+            json!({"id":"original","session":"tab","result":{"exit_code":0}}),
+        );
+        state.jobs.get_mut("original").unwrap().updated = 0;
+        state.history.clear();
+        state.history.insert((0, "original".into()));
+        assert_eq!(
+            state.request("GET", "/jobs/original", json!({})).1["status"],
+            "history_expired"
+        );
+        assert!(state.jobs["original"].payload.is_null());
+        assert!(state.jobs["original"].result.is_null());
+        assert_eq!(
+            state
+                .request(
+                    "POST",
+                    "/sessions/tab/exec",
+                    json!({"owner":"one","request_id":"original","command":"pwd"})
+                )
+                .0,
+            409
+        );
+        assert!(state
+            .request("POST", "/actor/poll", json!({"id":"tab","connected":true}))
+            .1["job"]
+            .is_null());
+    }
+    #[test]
+    fn queued_deadline_expires_without_delivery_or_busy_leak() {
+        let mut state = State::default();
+        actor(&mut state);
+        state.request("POST", "/sessions/tab/claim", json!({"owner":"one"}));
+        state.request(
+            "POST",
+            "/sessions/tab/exec",
+            json!({"owner":"one","request_id":"expired","command":"pwd"}),
+        );
+        state.jobs.get_mut("expired").unwrap().deadline = 0;
+        assert!(state
+            .request("POST", "/actor/poll", json!({"id":"tab","connected":true}))
+            .1["job"]
+            .is_null());
+        assert_eq!(
+            state.request("GET", "/jobs/expired", json!({})).1["status"],
+            "expired"
+        );
+        assert_eq!(
+            state
+                .request("POST", "/sessions/tab/release", json!({"owner":"one"}))
+                .0,
+            200
+        );
+    }
+    #[test]
+    fn mixed_command_and_input_payload_is_rejected() {
+        let mut state = State::default();
+        actor(&mut state);
+        state.request("POST", "/sessions/tab/claim", json!({"owner":"one"}));
+        for action in ["exec", "input"] {
+            assert_eq!(state.request("POST", &format!("/sessions/tab/{action}"), json!({"owner":"one","request_id":"mixed","command":"pwd","text":"different input"})).0, 400);
+        }
+        assert!(state
+            .request("POST", "/actor/poll", json!({"id":"tab","connected":true}))
+            .1["job"]
+            .is_null());
     }
 }

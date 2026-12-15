@@ -52,17 +52,6 @@ struct RegChange {
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn same_path(a: &Path, b: &Path) -> bool {
-    let mut left = a.components();
-    let mut right = b.components();
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y)) if x.as_os_str().eq_ignore_ascii_case(y.as_os_str()) => {}
-            _ => return false,
-        }
-    }
-}
 pub fn candidate(path: &Path) -> Option<Candidate> {
     let p = if path.is_dir() {
         if path.join("SecureCRTPortable.exe").exists() {
@@ -249,30 +238,53 @@ fn save(j: &Journal) -> Result<()> {
     scb_core::save_json(&journal_path(), j)
 }
 fn write_owned(j: &mut Journal, path: &Path, bytes: &[u8]) -> Result<()> {
-    write_owned_with(j, path, bytes, &save)
+    write_owned_with(j, &[(path, bytes)], &save)
 }
 fn write_owned_with(
     j: &mut Journal,
-    path: &Path,
-    bytes: &[u8],
+    files: &[(&Path, &[u8])],
     persist: &dyn Fn(&Journal) -> Result<()>,
 ) -> Result<()> {
-    if path.exists() {
-        let old = std::fs::read(path)?;
-        if old == bytes {
-            j.files.insert(path.into(), hash(bytes));
-            return persist(j);
-        }
-        if j.files.get(path) != Some(&hash(&old)) {
-            bail!(
-                "Refusing to overwrite a file modified outside Bridge: {}",
-                path.display()
-            );
-        }
+    let mut updates = Vec::with_capacity(files.len());
+    for &(path, bytes) in files {
+        let update = match std::fs::read(path) {
+            Ok(old) if old == bytes => false,
+            Ok(old) => {
+                if j.files.get(path) != Some(&hash(&old)) {
+                    bail!(
+                        "Refusing to overwrite a file modified outside Bridge: {}",
+                        path.display()
+                    );
+                }
+                // Probe without modifying content. Windows also requires this
+                // handle to close before atomic replacement can proceed.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .with_context(|| {
+                        format!(
+                            "无法更新文件：{}。请关闭使用该文件的程序，并确认当前用户有写入权限",
+                            path.display()
+                        )
+                    })?;
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("读取待安装文件失败：{}", path.display()));
+            }
+        };
+        updates.push(update);
     }
-    scb_core::atomic_write(path, bytes)?;
-    j.files.insert(path.into(), hash(bytes));
-    persist(j)
+    for (&(path, bytes), changed) in files.iter().zip(updates) {
+        if changed {
+            scb_core::atomic_write(path, bytes)?;
+        }
+        j.files.insert(path.into(), hash(bytes));
+        persist(j)?;
+    }
+    Ok(())
 }
 fn skill_preflight(j: &Journal, paths: &mut [PathBuf]) -> Result<()> {
     for dir in paths {
@@ -314,7 +326,7 @@ fn sync_skills(
     }
     persist(j)?;
     for dir in selected {
-        write_owned_with(j, &dir.join("SKILL.md"), SKILL.as_bytes(), persist)?;
+        write_owned_with(j, &[(&dir.join("SKILL.md"), SKILL.as_bytes())], persist)?;
         progress(
             49,
             &format!("AI Skill 已安装：{}", dir.join("SKILL.md").display()),
@@ -510,26 +522,22 @@ pub fn validate(args: &[String]) -> Result<()> {
     if !platform::securecrt_processes()?.is_empty() {
         bail!("请先关闭 SecureCRT，再继续安装。安装器不会关闭现有 SSH 会话。");
     }
-    let old = Installation::load().ok();
+    let old = Installation::load_optional()?;
     let dir = option(args, "--install-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::setup::default_directory(old.as_ref()));
     crate::setup::validate_directory(&dir)?;
     crate::setup::validate_uninstaller(args)?;
     if let Some(old) = old.as_ref() {
-        if !same_path(&old.install_dir, &dir)
-            || !same_path(&old.config_dir, &c.config)
-            || !same_path(&old.securecrt_exe, &c.executable)
+        if !skills::path_eq(&old.install_dir, &dir)
+            || !skills::path_eq(&old.config_dir, &c.config)
+            || !skills::path_eq(&old.securecrt_exe, &c.executable)
         {
             bail!("升级须沿用原安装目录和 SecureCRT 配置；更换位置请先卸载旧版。");
         }
     }
     let mut paths = skills::selected(args, old.as_ref())?;
-    let journal = if journal_path().exists() {
-        scb_core::load_json(&journal_path())?
-    } else {
-        Journal::default()
-    };
+    let journal = scb_core::load_optional_json(&journal_path())?.unwrap_or_default();
     registry_preflight(&journal)?;
     skill_preflight(&journal, &mut paths)
 }
@@ -546,24 +554,20 @@ pub fn install_with_progress(
     if !platform::securecrt_processes()?.is_empty() {
         bail!("请先关闭 SecureCRT（避免它退出时覆盖登录配置），再运行安装器。现有 SSH 会话没有被关闭或修改。");
     }
-    let previous_install = Installation::load().ok();
+    let previous_install = Installation::load_optional()?;
     let mut dir = option(args, "--install-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::setup::default_directory(previous_install.as_ref()));
     crate::setup::validate_directory(&dir)?;
     crate::setup::validate_uninstaller(args)?;
     let mut skill_dirs = skills::selected(args, previous_install.as_ref())?;
-    let mut j: Journal = if journal_path().exists() {
-        scb_core::load_json(&journal_path())?
-    } else {
-        Journal::default()
-    };
+    let mut j: Journal = scb_core::load_optional_json(&journal_path())?.unwrap_or_default();
     skill_preflight(&j, &mut skill_dirs)?;
     registry_preflight(&j)?;
     if let Some(old) = previous_install.as_ref() {
-        if !same_path(&old.install_dir, &dir)
-            || !same_path(&old.config_dir, &c.config)
-            || !same_path(&old.securecrt_exe, &c.executable)
+        if !skills::path_eq(&old.install_dir, &dir)
+            || !skills::path_eq(&old.config_dir, &c.config)
+            || !skills::path_eq(&old.securecrt_exe, &c.executable)
         {
             bail!("A different SecureCRT installation or configuration is registered. Uninstall it before changing installation location.");
         }
@@ -575,27 +579,8 @@ pub fn install_with_progress(
         c.config = old.config_dir.clone();
     }
     platform::private_directory(&scb_core::data_dir())?;
-    progress(10, "路径和权限检查通过，准备停止旧服务");
-    // Older brokers incorrectly persist paused=true on shutdown. Preserve the
-    // live user choice across upgrades instead of importing that shutdown side effect.
-    let previous_pause = crate::local("GET", "/health", &json!({}))
-        .ok()
-        .and_then(|v| v["paused"].as_bool());
-    let _ = std::fs::write(scb_core::data_dir().join("stopped"), b"install");
-    let _ = crate::local("POST", "/shutdown", &json!({}));
-    for _ in 0..30 {
-        if crate::local("GET", "/health", &json!({})).is_err() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    std::thread::sleep(Duration::from_millis(700));
-    if let Some(paused) = previous_pause {
-        scb_core::save_json(
-            &scb_core::data_dir().join("preferences.json"),
-            &json!({"paused":paused}),
-        )?;
-    }
+    progress(10, "安装参数检查通过，准备停止旧服务");
+    platform::stop_server()?;
     progress(20, "旧服务已停止，读取安装记录并保留原配置备份");
     j.skipped.clear();
     std::fs::create_dir_all(&dir)?;
@@ -608,18 +593,34 @@ pub fn install_with_progress(
         skill_dir: skill_dirs.first().cloned().unwrap_or_default(),
         skill_dirs: Some(skill_dirs.clone()),
     };
-    // Save discovery early so repair/uninstall can recover a partial install.
-    scb_core::save_json(&scb_core::data_dir().join("installation.json"), &install)?;
-    write_owned(&mut j, &dir.join("scb_engine.dll"), crate::ENGINE)?;
-    progress(32, "终端接入模块已写入");
-    let exe = std::env::current_exe()?;
-    let bytes = std::fs::read(&exe)?;
-    write_owned(&mut j, &dir.join("securecrt-bridge.exe"), &bytes)?;
-    write_owned(&mut j, &dir.join("securecrt-session.exe"), crate::SESSION)?;
-    if let Some(path) = option(args, "--external-uninstaller") {
-        write_owned(&mut j, &dir.join("Uninstall.exe"), &std::fs::read(path)?)?;
+    // A first install needs discovery for recovery. An upgrade keeps the old
+    // version recorded until its files and configuration have been written.
+    if previous_install.is_none() {
+        scb_core::save_json(&scb_core::data_dir().join("installation.json"), &install)?;
     }
-    progress(43, "本地服务和命令行程序已写入");
+    let exe = std::env::current_exe()?;
+    let bytes =
+        std::fs::read(&exe).with_context(|| format!("读取安装程序载荷失败：{}", exe.display()))?;
+    let uninstaller = option(args, "--external-uninstaller")
+        .map(|path| std::fs::read(path).with_context(|| format!("读取卸载程序失败：{path}")))
+        .transpose()?;
+    let program_paths = [
+        dir.join("scb_engine.dll"),
+        dir.join("securecrt-bridge.exe"),
+        dir.join("securecrt-session.exe"),
+        dir.join("Uninstall.exe"),
+    ];
+    let mut programs = vec![
+        (program_paths[0].as_path(), crate::ENGINE),
+        (program_paths[1].as_path(), bytes.as_slice()),
+        (program_paths[2].as_path(), crate::SESSION),
+    ];
+    if let Some(bytes) = &uninstaller {
+        programs.push((program_paths[3].as_path(), bytes.as_slice()));
+    }
+    progress(28, "检查程序文件是否可更新；如被占用，请关闭对应接入进程");
+    write_owned_with(&mut j, &programs, &save)?;
+    progress(43, "终端接入模块、本地服务和命令行程序已写入");
     let previous_skills = previous_install
         .as_ref()
         .map(Installation::skill_paths)
@@ -736,14 +737,15 @@ pub fn install_with_progress(
         ),
     );
     save(&j)?;
+    scb_core::save_json(&scb_core::data_dir().join("installation.json"), &install)?;
     progress(95, "正在启动并检查本地服务");
     crate::start()?;
     for skipped in &j.skipped {
         progress(98, &format!("保留原配置：{skipped}"));
     }
-    progress(100, "安装完成，可以打开 SecureCRT 或从齐治连接 SSH");
+    progress(100, "安装完成，可以打开 SecureCRT");
     if args.is_empty() || args.iter().any(|s| s == "--gui") {
-        platform::message(&format!("安装完成。\n\n现在打开 SecureCRT 或从齐治点击 SSH，即可自动接入。\n托盘菜单可暂停、恢复或退出。\n\n配置已备份，Skill 安装目录数：{}。\n保留项：{}",skill_dirs.len(),j.skipped.len()),false);
+        platform::message(&format!("安装完成。\n\n重新连接 SecureCRT 后即可自动接入。\n托盘菜单可暂停、恢复或退出。\n\n配置已备份，Skill 安装目录数：{}。\n保留项：{}",skill_dirs.len(),j.skipped.len()),false);
     }
     Ok(
         json!({"ok":true,"installation":install,"hooked_sessions":j.changes.len(),"skipped":j.skipped}),
@@ -756,7 +758,7 @@ pub fn uninstall_with_progress(args: &[String], progress: &dyn Fn(u32, &str)) ->
     progress(0, "检查已安装版本和 SecureCRT 状态");
     let install = Installation::load()?;
     if let Some(expected) = option(args, "--expect-dir") {
-        if !same_path(&install.install_dir, Path::new(expected)) {
+        if !skills::path_eq(&install.install_dir, Path::new(expected)) {
             bail!("当前安装位置与此卸载程序不匹配，未进行卸载。");
         }
     }
@@ -766,12 +768,10 @@ pub fn uninstall_with_progress(args: &[String], progress: &dyn Fn(u32, &str)) ->
     let mut conflicts = Vec::new();
     let j: Journal = scb_core::load_json(&journal_path())?;
     progress(10, "正在停止本地服务");
-    std::fs::write(scb_core::data_dir().join("stopped"), b"uninstalled")?;
-    let _ = crate::local("POST", "/shutdown", &json!({}));
-    std::thread::sleep(Duration::from_millis(600));
+    platform::stop_server()?;
     progress(25, "正在恢复原来的会话登录配置");
     for change in &j.changes {
-        if change.path.exists() {
+        if change.path.try_exists()? {
             for key in config::restore(change)? {
                 conflicts.push(format!("{}: {key}", change.path.display()));
             }
@@ -789,17 +789,17 @@ pub fn uninstall_with_progress(args: &[String], progress: &dyn Fn(u32, &str)) ->
     progress(65, "正在移除程序和 AI skill，保留用户修改的文件");
     // Never recursively delete an installation tree or remove user-edited files.
     for (path, expected) in &j.files {
-        if let Ok(bytes) = std::fs::read(path) {
-            if hash(&bytes) == *expected {
-                if std::fs::remove_file(path).is_err() {
-                    conflicts.push(format!(
-                        "Still in use; remove after exit: {}",
-                        path.display()
-                    ));
-                }
-            } else {
-                conflicts.push(format!("User-modified file retained: {}", path.display()));
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if hash(&bytes) == *expected {
+            if let Err(error) = std::fs::remove_file(path) {
+                conflicts.push(format!("File retained: {} ({error})", path.display()));
             }
+        } else {
+            conflicts.push(format!("User-modified file retained: {}", path.display()));
         }
     }
     let _ = std::fs::remove_dir(install.install_dir.join("hooks"));
@@ -807,8 +807,13 @@ pub fn uninstall_with_progress(args: &[String], progress: &dyn Fn(u32, &str)) ->
     for dir in install.skill_paths().iter().chain(&j.skill_dirs) {
         let _ = std::fs::remove_dir(dir);
     }
-    let _ = std::fs::remove_file(scb_core::data_dir().join("connection.json"));
-    let _ = std::fs::remove_file(scb_core::data_dir().join("installation.json"));
+    for name in ["connection.json", "installation.json"] {
+        match std::fs::remove_file(scb_core::data_dir().join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     // Retain the journal/backups for recovery; a subsequent install starts a new journal.
     let archived = scb_core::data_dir().join(format!("uninstalled-{}.json", scb_core::now_ms()));
     std::fs::rename(journal_path(), archived)?;
@@ -832,6 +837,59 @@ pub fn uninstall_with_progress(args: &[String], progress: &dyn Fn(u32, &str)) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn occupied_payload_blocks_the_whole_batch_without_changing_the_journal() {
+        use std::{cell::Cell, os::windows::fs::OpenOptionsExt};
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let root = std::env::temp_dir().join(format!("scb-payload-{}", scb_core::id()));
+        std::fs::create_dir(&root).unwrap();
+        let first = root.join("engine.dll");
+        let second = root.join("bridge.exe");
+        let mut journal = Journal::default();
+        for path in [&first, &second] {
+            std::fs::write(path, b"old").unwrap();
+            journal.files.insert(path.clone(), hash(b"old"));
+        }
+        let saves = Cell::new(0);
+        let persist = |_: &Journal| {
+            saves.set(saves.get() + 1);
+            Ok(())
+        };
+        let before = serde_json::to_value(&journal).unwrap();
+        let blocker = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&second)
+            .unwrap();
+        let files = [
+            (first.as_path(), b"new".as_slice()),
+            (second.as_path(), b"new"),
+        ];
+        let error = write_owned_with(&mut journal, &files, &persist).unwrap_err();
+        assert!(format!("{error:#}").contains(&second.display().to_string()));
+        assert_eq!(std::fs::read(&first).unwrap(), b"old");
+        assert_eq!(std::fs::read(&second).unwrap(), b"old");
+        assert_eq!(serde_json::to_value(&journal).unwrap(), before);
+        assert_eq!(saves.get(), 0);
+        // The failed batch must release its earlier write handles.
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .open(&first)
+                .unwrap(),
+        );
+        drop(blocker);
+        write_owned_with(&mut journal, &files, &persist).unwrap();
+        assert_eq!(saves.get(), 2);
+        for path in [&first, &second] {
+            assert_eq!(std::fs::read(path).unwrap(), b"new");
+            assert_eq!(journal.files.get(path), Some(&hash(b"new")));
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn missing_owned_registration_can_be_repaired_but_foreign_values_cannot() {
         let old = RegChange {
@@ -897,7 +955,7 @@ mod tests {
         sync_skills(
             &mut j,
             &[codex.clone(), dsh.clone()],
-            &[custom.clone()],
+            std::slice::from_ref(&custom),
             &persist,
             &progress,
         )
@@ -906,7 +964,14 @@ mod tests {
         assert_eq!(std::fs::read(dsh.join("SKILL.md")).unwrap(), b"user edit");
         assert_eq!(j.skipped.len(), 1);
         assert!(custom.join("SKILL.md").exists());
-        sync_skills(&mut j, &[custom.clone()], &[], &persist, &progress).unwrap();
+        sync_skills(
+            &mut j,
+            std::slice::from_ref(&custom),
+            &[],
+            &persist,
+            &progress,
+        )
+        .unwrap();
         assert!(!custom.exists());
         assert!(dsh.join("SKILL.md").exists());
         // Delete only this fixture's known leaf files and empty directories.
@@ -932,7 +997,7 @@ mod tests {
         let c = candidate(&root).unwrap();
         assert!(c.executable.ends_with("App/Clients/SecureCRT.exe"));
         assert!(c.config.ends_with("Data/Config"));
-        assert!(same_path(
+        assert!(skills::path_eq(
             &candidate(&c.executable).unwrap().launcher,
             &c.launcher
         ));
@@ -940,11 +1005,11 @@ mod tests {
     }
     #[test]
     fn upgrade_path_matching_ignores_windows_case_and_separators() {
-        assert!(same_path(
+        assert!(skills::path_eq(
             Path::new("d:\\example\\SecureCRT\\Data/Config"),
             Path::new("D:/Example/SecureCRT/Data/Config")
         ));
-        assert!(!same_path(
+        assert!(!skills::path_eq(
             Path::new("D:/SecureCRT"),
             Path::new("D:/SecureCRT2")
         ));

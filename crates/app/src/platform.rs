@@ -112,7 +112,7 @@ pub fn private_directory(path: &Path) -> Result<()> {
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
         let mut needed = 0;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-        let mut data = vec![0usize; (needed as usize + 7) / 8];
+        let mut data = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
         let result = GetTokenInformation(
             token,
             TokenUser,
@@ -164,7 +164,47 @@ impl Drop for Handle {
         }
     }
 }
-pub fn singleton() -> Result<Option<Handle>> {
+pub fn stop_server() -> Result<()> {
+    std::fs::write(scb_core::data_dir().join("stopped"), b"user")?;
+    let Some(cfg) = scb_core::load_optional_json::<scb_core::Discovery>(
+        &scb_core::data_dir().join("connection.json"),
+    )?
+    else {
+        return Ok(());
+    };
+    let process = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, cfg.pid) } {
+        Ok(handle) => Handle(handle),
+        Err(error)
+            if error.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) =>
+        {
+            return Ok(())
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if unsafe { WaitForSingleObject(process.0, 0) } == WAIT_OBJECT_0 {
+        return Ok(());
+    }
+    let reply = scb_core::http::call(&cfg, "POST", "/shutdown", &serde_json::json!({}))?;
+    anyhow::ensure!(
+        reply["ok"] == true,
+        "Service rejected shutdown; installation has stopped"
+    );
+    match unsafe { WaitForSingleObject(process.0, 3000) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_FAILED => Err(windows::core::Error::from_thread().into()),
+        _ => bail!("Service has not exited; no program files were changed"),
+    }
+}
+pub struct Instance(pub HANDLE);
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+pub fn singleton() -> Result<Option<Instance>> {
     use sha2::{Digest, Sha256};
     let key = format!(
         "Local\\SecureCRTBridge-{:x}",
@@ -175,14 +215,27 @@ pub fn singleton() -> Result<Option<Handle>> {
                 .as_bytes()
         )
     );
-    let h = unsafe { CreateMutexW(None, false, PCWSTR(w(key).as_ptr())) }?;
+    let h = unsafe { CreateMutexW(None, true, PCWSTR(w(key).as_ptr())) }?;
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // The first process owns the mutex until it publishes a usable connection.
+        let status = unsafe { WaitForSingleObject(h, 3000) };
+        if status == WAIT_ABANDONED {
+            return Ok(Some(Instance(h)));
+        }
+        let handle = Handle(h);
+        if status == WAIT_FAILED {
+            return Err(windows::core::Error::from_thread().into());
+        }
+        anyhow::ensure!(
+            status == WAIT_OBJECT_0,
+            "Service initialization has not completed"
+        );
         unsafe {
-            let _ = CloseHandle(h);
+            ReleaseMutex(handle.0)?;
         }
         return Ok(None);
     }
-    Ok(Some(Handle(h)))
+    Ok(Some(Instance(h)))
 }
 pub fn securecrt_processes() -> Result<Vec<u32>> {
     unsafe {

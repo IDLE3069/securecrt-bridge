@@ -67,7 +67,7 @@ pub fn default_directory(previous: Option<&Installation>) -> PathBuf {
     })
 }
 pub fn export(path: &Path) -> Result<Value> {
-    let previous = Installation::load().ok();
+    let previous = Installation::load_optional()?;
     let candidates = installer::detect();
     let mut plan = Plan::new();
     put(

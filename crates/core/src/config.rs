@@ -15,14 +15,16 @@ pub struct Change {
 
 pub fn decode(bytes: &[u8]) -> Result<(String, bool)> {
     if bytes.starts_with(&[255, 254]) {
-        if bytes.len() % 2 != 0 {
+        let (pairs, remainder) = bytes[2..].as_chunks::<2>();
+        if !remainder.is_empty() {
             bail!("Invalid UTF-16 config");
         }
         Ok((
             String::from_utf16(
-                &bytes[2..]
-                    .chunks_exact(2)
-                    .map(|x| u16::from_le_bytes([x[0], x[1]]))
+                &pairs
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
                     .collect::<Vec<_>>(),
             )?,
             true,

@@ -2,4 +2,12 @@
 /.build/
 /dist/
 *.log
+*.log.1
+connection.json
+installation.json
+diagnostic-results/
 /PROJECT_STATUS.md
+/docs/REVIEW-*.md
+/probe-report.json
+/preferences.json
+/stopped

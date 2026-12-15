@@ -61,10 +61,9 @@ fn discover_with(
             });
             let directory = root.join("skills").join(NAME);
             let detected = configured.is_some() || root.is_dir() || on_path(executable);
-            let selected = detected
-                || previous_paths
-                    .as_ref()
-                    .is_some_and(|dirs| dirs.iter().any(|p| path_eq(p, &directory)));
+            let selected = previous_paths
+                .as_ref()
+                .map_or(detected, |dirs| dirs.iter().any(|p| path_eq(p, &directory)));
             Client {
                 name: name.into(),
                 directory,
@@ -162,7 +161,7 @@ pub fn selected(args: &[String], previous: Option<&Installation>) -> Result<Vec<
                 normalize(explicit)
             } else {
                 normalize(
-                    discover(previous)
+                    discover(if mode == Some("auto") { None } else { previous })
                         .into_iter()
                         .filter(|c| c.selected)
                         .map(|c| c.directory)
@@ -241,7 +240,7 @@ mod tests {
         assert_eq!(clients.last().unwrap().directory, old.skill_dir);
         old.skill_dirs = Some(vec![]);
         assert!(
-            discover_with(Path::new("C:/Example"), &|_| None, &|_| false, Some(&old))
+            discover_with(Path::new("C:/Example"), &|_| None, &|_| true, Some(&old))
                 .iter()
                 .all(|c| !c.selected)
         );

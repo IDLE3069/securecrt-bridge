@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub fn now_ms() -> u64 {
@@ -29,38 +29,40 @@ pub fn data_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
         .join("AppData/Local/SecureCRTBridge")
 }
+#[cfg(windows)]
 pub fn w(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    use windows::{
-        core::PCWSTR,
-        Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        },
-    };
-    std::fs::create_dir_all(path.parent().context("No parent directory")?)?;
+    let parent = path.parent().context("No parent directory")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("创建目录失败：{}", parent.display()))?;
     let tmp = path.with_extension(format!("{}.tmp", id()));
-    std::fs::write(&tmp, bytes)?;
-    let source = w(&tmp);
-    let target = w(path);
-    let mut last = None;
-    for _ in 0..10 {
-        match unsafe {
+    let result = (|| -> Result<()> {
+        std::fs::write(&tmp, bytes)
+            .with_context(|| format!("写入临时文件失败：{}", tmp.display()))?;
+        #[cfg(windows)]
+        unsafe {
+            use windows::{
+                core::PCWSTR,
+                Win32::Storage::FileSystem::{
+                    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+                },
+            };
             MoveFileExW(
-                PCWSTR(source.as_ptr()),
-                PCWSTR(target.as_ptr()),
+                PCWSTR(w(&tmp).as_ptr()),
+                PCWSTR(w(path).as_ptr()),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
-        } {
-            Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
+            .with_context(|| format!("替换文件失败：{}", path.display()))?;
         }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        #[cfg(not(windows))]
+        std::fs::rename(&tmp, path).with_context(|| format!("替换文件失败：{}", path.display()))?;
+        Ok(())
+    })();
     let _ = std::fs::remove_file(tmp);
-    Err(last.unwrap().into())
+    result
 }
 pub fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
     atomic_write(path, &serde_json::to_vec_pretty(value)?)
@@ -69,6 +71,13 @@ pub fn load_json<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(
         &std::fs::read(path).with_context(|| format!("Read {}", path.display()))?,
     )?)
+}
+pub fn load_optional_json<T: for<'a> Deserialize<'a>>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Read {}", path.display())),
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Discovery {
@@ -98,6 +107,9 @@ pub struct Installation {
     pub skill_dirs: Option<Vec<PathBuf>>,
 }
 impl Installation {
+    pub fn load_optional() -> Result<Option<Self>> {
+        load_optional_json(&data_dir().join("installation.json"))
+    }
     pub fn skill_paths(&self) -> Vec<PathBuf> {
         self.skill_dirs.clone().unwrap_or_else(|| {
             if self.skill_dir.as_os_str().is_empty() {
@@ -144,5 +156,30 @@ mod tests {
         assert!(constant_time_eq("abc", "abc"));
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "ab"));
+    }
+    #[test]
+    fn optional_json_only_defaults_for_a_missing_file() {
+        let root = std::env::temp_dir().join(format!("scb-json-{}", id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("state.json");
+        assert!(load_optional_json::<serde_json::Value>(&path)
+            .unwrap()
+            .is_none());
+        std::fs::write(&path, b"broken JSON").unwrap();
+        assert!(load_optional_json::<serde_json::Value>(&path).is_err());
+        assert!(load_optional_json::<serde_json::Value>(&root).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn atomic_write_failure_cleans_temporary_file() {
+        let root = std::env::temp_dir().join(format!("scb-write-{}", id()));
+        let destination = root.join("directory");
+        std::fs::create_dir_all(&destination).unwrap();
+        assert!(atomic_write(&destination, b"data").is_err());
+        assert!(destination.is_dir());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir(destination).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

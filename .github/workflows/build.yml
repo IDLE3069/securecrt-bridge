@@ -35,6 +35,9 @@ jobs:
       - name: Test persistent console channel
         shell: pwsh
         run: python tests/channel_process.py --exe "$pwd/target/release/securecrt-session.exe" --data "$pwd/target/channel-smoke"
+      - name: Test isolated service lifecycle
+        shell: pwsh
+        run: python tests/service_process.py --exe "$pwd/target/release/securecrt-bridge.exe"
       - name: Test installer controls
         shell: pwsh
         run: |

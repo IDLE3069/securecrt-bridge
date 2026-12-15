@@ -22,6 +22,7 @@ use windows::{
     },
 };
 const INFER_PATH: u32 = WM_APP + 1;
+const WORKER_EVENT: u32 = WM_APP + 2;
 
 const INSTALL: usize = 101;
 const UNINSTALL: usize = 102;
@@ -73,6 +74,19 @@ struct Ui {
     installed: Option<Installation>,
 }
 thread_local! {static UI:RefCell<Option<Ui>>=const{RefCell::new(None)};}
+fn notify(tx: &Sender<Event>, window: usize, event: Event) {
+    if tx.send(event).is_ok() {
+        // The user may close the window while detection is running.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(window as *mut _)),
+                WORKER_EVENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
 fn get_text(hwnd: HWND) -> String {
     unsafe {
         let mut text = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
@@ -339,8 +353,9 @@ fn detect() {
             append(ui, "开始查找本机 SecureCRT 安装位置");
             state_controls(ui);
             let tx = ui.tx.clone();
+            let window = ui.window.0 as usize;
             std::thread::spawn(move || {
-                let _ = tx.send(Event::Detected(installer::detect()));
+                notify(&tx, window, Event::Detected(installer::detect()));
             });
         }
     });
@@ -462,53 +477,92 @@ fn start() {
                 args.extend(["--skill-dir".into(), path.display().to_string()]);
             }
         }
-        Some((ui.tx.clone(), ui.remove, args))
+        Some((ui.tx.clone(), ui.window.0 as usize, ui.remove, args))
     });
-    if let Some((tx, remove, args)) = task {
+    if let Some((tx, window, remove, args)) = task {
         std::thread::spawn(move || {
-            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
             let progress = |percent, text: &str| {
-                let _ = tx.send(Event::Step(percent, text.to_owned()));
+                notify(&tx, window, Event::Step(percent, text.to_owned()));
             };
-            let result = if remove {
-                installer::uninstall_with_progress(&args, &progress)
-            } else {
-                installer::install_with_progress(&args, false, &progress)
-            };
-            if initialized {
+            let result = (|| -> Result<Value> {
+                unsafe {
+                    CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+                }
+                let result = if remove {
+                    installer::uninstall_with_progress(&args, &progress)
+                } else {
+                    installer::install_with_progress(&args, false, &progress)
+                };
                 unsafe {
                     CoUninitialize();
                 }
-            }
-            let _ = tx.send(Event::Finished(result.map_err(|e| format!("{e:#}"))));
+                result
+            })();
+            notify(
+                &tx,
+                window,
+                Event::Finished(result.map_err(|e| format!("{e:#}"))),
+            );
         });
     }
 }
 fn drain() {
-    UI.with(|cell|{let mut state=cell.borrow_mut();let Some(ui)=state.as_mut()else{return;};
-    while let Ok(event)=ui.rx.try_recv(){match event{
-        Event::Detected(found)=>{
-            ui.detecting=false;
-            if get_text(ui.path).trim().is_empty(){if let Some(c)=found.first(){set_candidate(ui,c);}}
-            if found.is_empty(){append(ui,"未自动找到 SecureCRT，请点击“浏览…”手动选择。");}
-            else{for c in &found{append(ui,&format!("发现：{}",c.launcher.display()));}}
-            set_text(ui.status,if ui.remove{"准备卸载：恢复原配置，保留备份及用户修改的文件"}else{"路径已就绪。请确认后开始安装；执行前请关闭 SecureCRT。"});state_controls(ui);
-        },
-        Event::Step(percent,text)=>{send(ui.progress,PBM_SETPOS,percent.min(100)as usize,0);set_text(ui.percent,&format!("{}%",percent.min(100)));set_text(ui.status,&text);append(ui,&text);},
-        Event::Finished(result)=>{
-            ui.running=false;ui.installed=Installation::load().ok();
-            match result{
-                Ok(value)=>{
-                    let retained=value["retained"].as_array().map_or(0,Vec::len);let skipped=value["skipped"].as_array().map_or(0,Vec::len);
-                    let text=if ui.remove{format!("卸载完成。原配置备份已保留；保留项：{retained}。")}
-                        else{format!("安装完成。现在可以从齐治连接 SSH；保留原配置的会话：{skipped}。")};
-                    set_text(ui.status,&text);append(ui,&text);
-                },
-                Err(error)=>{set_text(ui.status,"未完成，请查看下方原因；解决后可重试。");append(ui,&format!("错误：{error}"));}
-            }state_controls(ui);
+    UI.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let Some(ui) = state.as_mut() else { return; };
+        while let Ok(event) = ui.rx.try_recv() {
+            match event {
+                Event::Detected(found) => {
+                    ui.detecting = false;
+                    if get_text(ui.path).trim().is_empty() {
+                        if let Some(candidate) = found.first() { set_candidate(ui, candidate); }
+                    }
+                    if found.is_empty() {
+                        append(ui, "未自动找到 SecureCRT，请点击“浏览…”手动选择。");
+                    } else {
+                        for candidate in found { append(ui, &format!("发现：{}", candidate.launcher.display())); }
+                    }
+                    set_text(ui.status, if ui.remove {
+                        "准备卸载：恢复原配置，保留备份及用户修改的文件"
+                    } else {
+                        "路径已就绪。请确认后开始安装；执行前请关闭 SecureCRT。"
+                    });
+                    state_controls(ui);
+                }
+                Event::Step(percent, text) => {
+                    send(ui.progress, PBM_SETPOS, percent.min(100) as usize, 0);
+                    set_text(ui.percent, &format!("{}%", percent.min(100)));
+                    set_text(ui.status, &text);
+                    append(ui, &text);
+                }
+                Event::Finished(result) => {
+                    ui.running = false;
+                    let result = result.and_then(|value| {
+                        ui.installed = Installation::load_optional().map_err(|error| format!("{error:#}"))?;
+                        Ok(value)
+                    });
+                    match result {
+                        Ok(value) => {
+                            let retained = value["retained"].as_array().map_or(0, Vec::len);
+                            let skipped = value["skipped"].as_array().map_or(0, Vec::len);
+                            let text = if ui.remove {
+                                format!("卸载完成。原配置备份已保留；保留项：{retained}。")
+                            } else {
+                                format!("安装完成。重新连接 SecureCRT 后即可使用。已为 {skipped} 个会话保留原配置。")
+                            };
+                            set_text(ui.status, &text);
+                            append(ui, &text);
+                        }
+                        Err(error) => {
+                            set_text(ui.status, "未完成，请查看下方原因；解决后可重试。");
+                            append(ui, &format!("错误：{error}"));
+                        }
+                    }
+                    state_controls(ui);
+                }
+            }
         }
-    }}
-});
+    });
 }
 unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
@@ -544,7 +598,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             infer_path();
             return LRESULT(0);
         }
-        WM_TIMER => {
+        WORKER_EVENT => {
             drain();
             return LRESULT(0);
         }
@@ -568,10 +622,7 @@ unsafe fn control(
     class: &str,
     text: &str,
     style: WINDOW_STYLE,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
+    [x, y, width, height]: [i32; 4],
     id: usize,
     font: HFONT,
 ) -> Result<HWND> {
@@ -593,6 +644,7 @@ unsafe fn control(
     Ok(hwnd)
 }
 unsafe fn create(args: &[String]) -> Result<HWND> {
+    let installed = Installation::load_optional()?;
     anyhow::ensure!(
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -671,10 +723,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "STATIC",
         "SecureCRT Bridge",
         WINDOW_STYLE(0),
-        24,
-        18,
-        710,
-        38,
+        [24, 18, 710, 38],
         0,
         title_font,
     )?;
@@ -683,10 +732,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "STATIC",
         "保留现有终端，为 SSH 会话增加本地共享接口",
         WINDOW_STYLE(0),
-        26,
-        59,
-        700,
-        26,
+        [26, 59, 700, 26],
         0,
         font,
     )?;
@@ -695,10 +741,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "BUTTON",
         "安装 / 升级",
         WS_TABSTOP | WS_GROUP | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        24,
-        95,
-        180,
-        28,
+        [24, 95, 180, 28],
         INSTALL,
         font,
     )?;
@@ -707,10 +750,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "BUTTON",
         "卸载桥接",
         WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        225,
-        95,
-        170,
-        28,
+        [225, 95, 170, 28],
         UNINSTALL,
         font,
     )?;
@@ -719,10 +759,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "STATIC",
         "SecureCRT 安装目录",
         WINDOW_STYLE(0),
-        24,
-        138,
-        500,
-        23,
+        [24, 138, 500, 23],
         0,
         font,
     )?;
@@ -731,10 +768,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "EDIT",
         "",
         WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        24,
-        165,
-        598,
-        30,
+        [24, 165, 598, 30],
         PATH_EDIT,
         font,
     )?;
@@ -743,10 +777,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "BUTTON",
         "浏览…",
         WS_TABSTOP,
-        634,
-        165,
-        102,
-        30,
+        [634, 165, 102, 30],
         PATH_BROWSE,
         font,
     )?;
@@ -755,10 +786,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "STATIC",
         "SecureCRT 配置目录（包含 Sessions 文件夹）",
         WINDOW_STYLE(0),
-        24,
-        207,
-        690,
-        23,
+        [24, 207, 690, 23],
         0,
         font,
     )?;
@@ -767,10 +795,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "EDIT",
         "",
         WS_TABSTOP | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        24,
-        234,
-        598,
-        30,
+        [24, 234, 598, 30],
         CONFIG_EDIT,
         font,
     )?;
@@ -779,10 +804,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "BUTTON",
         "浏览…",
         WS_TABSTOP,
-        634,
-        234,
-        102,
-        30,
+        [634, 234, 102, 30],
         CONFIG_BROWSE,
         font,
     )?;
@@ -791,10 +813,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "STATIC",
         "桥接组件默认安装到用户程序目录；升级沿用原位置。",
         WINDOW_STYLE(SS_PATHELLIPSIS.0),
-        24,
-        275,
-        712,
-        25,
+        [24, 275, 712, 25],
         0,
         font,
     )?;
@@ -803,10 +822,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "BUTTON",
         "安装 AI Skill（默认勾选已检测到的客户端，可多选）",
         WS_TABSTOP | WS_GROUP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-        24,
-        306,
-        712,
-        26,
+        [24, 306, 712, 26],
         SKILLS_ENABLE,
         font,
     )?;
@@ -816,10 +832,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "SysListView32",
         "",
         WS_TABSTOP | WS_BORDER | WINDOW_STYLE(LVS_REPORT | LVS_SHOWSELALWAYS),
-        24,
-        338,
-        712,
-        132,
+        [24, 338, 712, 132],
         SKILLS_LIST,
         font,
     )?;
@@ -856,10 +869,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "BUTTON",
         "其他客户端 / 添加目录…",
         WS_TABSTOP,
-        24,
-        479,
-        230,
-        30,
+        [24, 479, 230, 30],
         SKILLS_ADD,
         font,
     )?;
@@ -868,10 +878,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "BUTTON",
         "修改选中行目录…",
         WS_TABSTOP,
-        270,
-        479,
-        190,
-        30,
+        [270, 479, 190, 30],
         SKILLS_EDIT,
         font,
     )?;
@@ -880,10 +887,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "STATIC",
         "开始安装前请关闭 SecureCRT。",
         WINDOW_STYLE(0),
-        475,
-        483,
-        261,
-        24,
+        [475, 483, 261, 24],
         0,
         font,
     )?;
@@ -892,10 +896,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "STATIC",
         "请选择路径，然后开始安装。",
         WINDOW_STYLE(SS_PATHELLIPSIS.0),
-        24,
-        524,
-        640,
-        26,
+        [24, 524, 640, 26],
         0,
         font,
     )?;
@@ -904,10 +905,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "STATIC",
         "0%",
         WINDOW_STYLE(SS_RIGHT.0),
-        670,
-        524,
-        66,
-        26,
+        [670, 524, 66, 26],
         0,
         font,
     )?;
@@ -916,10 +914,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "msctls_progress32",
         "",
         WINDOW_STYLE(0),
-        24,
-        556,
-        712,
-        22,
+        [24, 556, 712, 22],
         0,
         font,
     )?;
@@ -929,10 +924,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "STATIC",
         "执行步骤",
         WINDOW_STYLE(0),
-        24,
-        594,
-        712,
-        23,
+        [24, 594, 712, 23],
         0,
         font,
     )?;
@@ -944,10 +936,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
             | WS_BORDER
             | WS_VSCROLL
             | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32),
-        24,
-        622,
-        712,
-        143,
+        [24, 622, 712, 143],
         0,
         font,
     )?;
@@ -957,10 +946,7 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "BUTTON",
         "重新检测路径",
         WS_TABSTOP,
-        24,
-        782,
-        150,
-        32,
+        [24, 782, 150, 32],
         DETECT,
         font,
     )?;
@@ -969,18 +955,20 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
         "BUTTON",
         "开始安装 / 升级",
         WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-        418,
-        782,
-        184,
-        32,
+        [418, 782, 184, 32],
         START,
         font,
     )?;
     let close = control(
-        window, "BUTTON", "关闭", WS_TABSTOP, 618, 782, 118, 32, CLOSE, font,
+        window,
+        "BUTTON",
+        "关闭",
+        WS_TABSTOP,
+        [618, 782, 118, 32],
+        CLOSE,
+        font,
     )?;
     let (tx, rx) = mpsc::channel();
-    let installed = Installation::load().ok();
     let clients = skills::discover(installed.as_ref());
     let mut ui = Ui {
         window,
@@ -1057,7 +1045,6 @@ unsafe fn create(args: &[String]) -> Result<HWND> {
     }
     UI.with(|c| *c.borrow_mut() = Some(ui));
     mode(args.first().is_some_and(|a| a == "uninstall"));
-    SetTimer(Some(window), 1, 75, None);
     Ok(window)
 }
 pub fn run(args: &[String]) -> Result<()> {
@@ -1235,9 +1222,25 @@ pub fn self_test() -> Result<Value> {
                 let ui = state.as_mut().unwrap();
                 ui.running = true;
                 state_controls(ui);
-                let _ = ui.tx.send(Event::Step(62, "组件注册完成".into()));
+                notify(
+                    &ui.tx,
+                    ui.window.0 as usize,
+                    Event::Step(62, "组件注册完成".into()),
+                );
             });
-            drain();
+            let mut event = MSG::default();
+            anyhow::ensure!(
+                PeekMessageW(
+                    &mut event,
+                    Some(window),
+                    WORKER_EVENT,
+                    WORKER_EVENT,
+                    PM_REMOVE
+                )
+                .as_bool(),
+                "Worker notification missing"
+            );
+            DispatchMessageW(&event);
             UI.with(|c| -> Result<()> {
                 let state = c.borrow();
                 let ui = state.as_ref().unwrap();
@@ -1250,10 +1253,26 @@ pub fn self_test() -> Result<Value> {
                         .as_bool(),
                     "Double execution not prevented"
                 );
-                let _ = ui.tx.send(Event::Finished(Err("模拟路径错误".into())));
+                notify(
+                    &ui.tx,
+                    ui.window.0 as usize,
+                    Event::Finished(Err("模拟路径错误".into())),
+                );
                 Ok(())
             })?;
-            drain();
+            let mut event = MSG::default();
+            anyhow::ensure!(
+                PeekMessageW(
+                    &mut event,
+                    Some(window),
+                    WORKER_EVENT,
+                    WORKER_EVENT,
+                    PM_REMOVE
+                )
+                .as_bool(),
+                "Worker notification missing"
+            );
+            DispatchMessageW(&event);
             UI.with(|c| -> Result<()> {
                 let state = c.borrow();
                 let ui = state.as_ref().unwrap();
@@ -1269,7 +1288,7 @@ pub fn self_test() -> Result<Value> {
                 Ok(())
             })?;
             Ok(
-                json!({"ok":true,"progress_events":true,"uninstall_mode":true,"busy_controls":true,"error_and_retry":true,"skill_multi_select":true,"skill_skip_toggle":true,"mutations":0}),
+                json!({"ok":true,"progress_events":true,"worker_notifications":true,"uninstall_mode":true,"busy_controls":true,"error_and_retry":true,"skill_multi_select":true,"skill_skip_toggle":true,"mutations":0}),
             )
         })();
         let _ = DestroyWindow(window);

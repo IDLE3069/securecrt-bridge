@@ -7,7 +7,7 @@ use scb_core::{w, Discovery, Installation};
 use serde_json::{json, Value};
 use std::{
     net::{Ipv4Addr, TcpListener},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -29,14 +29,25 @@ fn main() {
     let args: Vec<_> = std::env::args().collect();
     let headless = args.iter().any(|a| a == "--headless");
     match run() {
-        Ok(result) => {
-            println!("{}", result);
+        Ok((directory, report)) => {
+            println!("{report}");
             if !headless {
-                platform::message(&format!("隔离诊断已结束。\n\n报告目录：{}\n结果：{}\n\n仅使用临时配置和本机模拟终端，没有修改现有登录配置或发送远程命令。",result["directory"].as_str().unwrap_or(""),if result["checks_passed"]==true{"全部检查通过"}else{"存在未通过项，请提供报告"}),false);
+                let status = if report["checks_passed"] == true {
+                    "全部检查通过"
+                } else {
+                    "存在未通过项，请检查 summary.json"
+                };
+                platform::message(
+                    &format!(
+                        "隔离诊断已结束。\n\n报告目录：{}\n结果：{status}\n\n仅使用临时配置和本机模拟终端，没有修改现有登录配置或发送远程命令。",
+                        directory.display()
+                    ),
+                    false,
+                );
             }
         }
         Err(e) => {
-            eprintln!("{e:#}");
+            eprintln!("Diagnostic run failed");
             if !headless {
                 platform::message(&format!("诊断未完成：{e:#}"), true);
             }
@@ -131,7 +142,7 @@ fn spawn_isolated(exe: &Path, config: &Path, extra: &[String]) -> Result<platfor
         args.extend_from_slice(extra);
         let command = args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ");
         let mut command = w(command);
-        let mut startup = STARTUPINFOW {
+        let startup = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
             dwFlags: STARTF_USESHOWWINDOW,
             wShowWindow: 0,
@@ -147,7 +158,7 @@ fn spawn_isolated(exe: &Path, config: &Path, extra: &[String]) -> Result<platfor
             CREATE_NO_WINDOW,
             None,
             PCWSTR::null(),
-            &mut startup,
+            &startup,
             &mut info,
         )?;
         let _ = CloseHandle(info.hThread);
@@ -181,10 +192,57 @@ fn display_server(listener: TcpListener, stop: Arc<AtomicBool>) -> Result<()> {
     }
     Ok(())
 }
+// Never forward probe JSON wholesale. Even known fields can carry strings
+// from older probes or malformed reports. Only export typed measurements.
+fn shareable_probe(raw: &Value) -> Option<Value> {
+    let mut report = json!({"ok": raw["ok"].as_bool()?});
+    for key in [
+        "checks_passed",
+        "global_dispatch_ok",
+        "connected",
+        "original_synchronous",
+        "connected_after",
+    ] {
+        if let Some(value) = raw[key].as_bool() {
+            report[key] = value.into();
+        }
+    }
+    for key in [
+        "remote_commands_sent",
+        "rows",
+        "columns",
+        "screen_char_count",
+        "host_thread_health_ms",
+        "sleep_ms",
+        "original_display_updates",
+        "async_display_updates",
+    ] {
+        if let Some(value) = raw[key].as_u64() {
+            report[key] = value.into();
+        }
+    }
+    for key in ["host_thread_health", "host_requests", "worker_requests"] {
+        if let Some(ok) = raw[key]["ok"].as_bool() {
+            let mut stats = json!({"ok": ok});
+            for metric in ["completed", "elapsed_ms"] {
+                if let Some(value) = raw[key][metric].as_u64() {
+                    stats[metric] = value.into();
+                }
+            }
+            report[key] = stats;
+        }
+    }
+    Some(report)
+}
+
+fn case_summary(raw: Option<&Value>) -> Value {
+    let report = raw.and_then(shareable_probe);
+    json!({"probe_completed": report.is_some(), "report": report})
+}
+
 fn run_case(exe: &Path, root: &Path, discovery: &Discovery, logon: bool) -> Result<Value> {
     std::fs::create_dir_all(root.join("config/Sessions"))?;
     std::fs::write(root.join("config/Global.ini"),"D:\"Single Instance\"=00000000\r\nD:\"Show Connect Dialog\"=00000000\r\nD:\"Use Auto Session\"=00000000\r\n")?;
-    scb_core::save_json(&root.join("connection.json"), discovery)?;
     let script = root.join("probe.scb");
     std::fs::write(
         &script,
@@ -216,12 +274,12 @@ fn run_case(exe: &Path, root: &Path, discovery: &Discovery, logon: bool) -> Resu
         vec!["/SCRIPT".into(), script.to_string_lossy().to_string()]
     };
     let result = (|| -> Result<Value> {
+        scb_core::save_json(&root.join("connection.json"), discovery)?;
         let child = spawn_isolated(exe, &root.join("config"), &extra)?;
         let start = Instant::now();
-        let mut completed = false;
+        let report_path = root.join("probe-report.json");
         while start.elapsed() < Duration::from_secs(15) {
-            if root.join("probe-report.json").exists() {
-                completed = true;
+            if report_path.exists() {
                 break;
             }
             if unsafe { WaitForSingleObject(child.0, 50) } == WAIT_OBJECT_0 {
@@ -235,18 +293,22 @@ fn run_case(exe: &Path, root: &Path, discovery: &Discovery, logon: bool) -> Resu
                 WaitForSingleObject(child.0, 1000);
             }
         }
-        Ok(
-            json!({"probe_completed":completed,"report":scb_core::load_json::<Value>(&root.join("probe-report.json")).ok()}),
-        )
+        // The child can exit between the last existence check and the wait.
+        let report = scb_core::load_json::<Value>(&report_path).ok();
+        Ok(case_summary(report.as_ref()))
     })();
     display_stop.store(true, Ordering::Relaxed);
     if let Some(worker) = display_worker {
         let _ = worker.join();
     }
-    let _ = std::fs::remove_file(root.join("connection.json"));
+    if let Err(error) = std::fs::remove_file(root.join("connection.json")) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error).context("Could not remove temporary diagnostic connection file");
+        }
+    }
     result
 }
-fn run() -> Result<Value> {
+fn run() -> Result<(PathBuf, Value)> {
     if ENGINE.is_empty() {
         bail!("Build release payload before running diagnostics");
     }
@@ -269,17 +331,11 @@ fn run() -> Result<Value> {
         epoch: scb_core::id(),
         pid: std::process::id(),
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_server = stop.clone();
+    let state = Arc::new(Mutex::new(scb_core::broker::State::default()));
+    let server_state = state.clone();
     let server_cfg = discovery.clone();
-    let server = std::thread::spawn(move || {
-        scb_core::broker::serve(
-            listener,
-            server_cfg,
-            Arc::new(Mutex::new(scb_core::broker::State::default())),
-            stop_server,
-        )
-    });
+    let server =
+        std::thread::spawn(move || scb_core::broker::serve(listener, server_cfg, server_state));
     let run_result = (|| -> Result<Value> {
         let startup = run_case(
             &install.securecrt_exe,
@@ -293,23 +349,71 @@ fn run() -> Result<Value> {
             &discovery,
             true,
         )?;
-        Ok(
-            json!({"ok":true,"directory":root,"checks_passed":startup["report"]["checks_passed"]==true&&logon["report"]["checks_passed"]==true,"startup":startup,"logon":logon}),
-        )
+        let passed = [&startup, &logon]
+            .iter()
+            .all(|case| case["report"]["ok"] == true && case["report"]["checks_passed"] == true);
+        Ok(json!({"ok": true, "checks_passed": passed, "startup": startup, "logon": logon}))
     })();
-    stop.store(true, Ordering::Relaxed);
-    let _ = server.join();
+    state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .shutdown = true;
+    let _ = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, discovery.port));
+    let server_result = server
+        .join()
+        .map_err(|_| anyhow::anyhow!("Diagnostic server thread failed"));
+    let run_result = run_result.and_then(|value| {
+        server_result??;
+        Ok(value)
+    });
     drop(registration);
-    let summary = match &run_result {
-        Ok(v) => v.clone(),
-        Err(e) => json!({"ok":false,"directory":root,"error":format!("{e:#}")}),
-    };
-    scb_core::save_json(&root.join("summary.json"), &summary)?;
-    run_result
+    // Keep local paths and unstructured errors out of the shareable file.
+    let failed = json!({"ok":false,"checks_passed":false,"error":"Diagnostic run failed"});
+    scb_core::save_json(
+        &root.join("summary.json"),
+        run_result.as_ref().unwrap_or(&failed),
+    )?;
+    Ok((root, run_result?))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn summary_only_includes_typed_probe_metrics() {
+        let raw = json!({
+            "ok": true, "checks_passed": false, "remote_commands_sent": 0,
+            "columns": 80, "rows": "private text", "connected": ["private text"],
+            "error": "private text", "directory": "private text", "extra": 12,
+            "worker_requests": {"ok": false, "error": "private text", "completed": 3,
+                                "elapsed_ms": {"detail": "private text"}},
+            "host_requests": {"ok": true, "elapsed_ms": 1, "completed": 20},
+            "host_thread_health": {"ok": "private text"}
+        });
+        assert_eq!(
+            case_summary(Some(&raw)),
+            json!({"probe_completed": true, "report": {
+                "ok": true, "checks_passed": false, "remote_commands_sent": 0,
+                "columns": 80, "worker_requests": {"ok": false, "completed": 3},
+                "host_requests": {"ok": true, "elapsed_ms": 1, "completed": 20}
+            }})
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_reports_do_not_signal_completion() {
+        for raw in [None, Some(json!(null)), Some(json!({"ok": "true"}))] {
+            assert_eq!(
+                case_summary(raw.as_ref()),
+                json!({"probe_completed": false, "report": null})
+            );
+        }
+        let failure = json!({"ok": false, "error": "private text"});
+        assert_eq!(
+            case_summary(Some(&failure)),
+            json!({"probe_completed": true, "report": {"ok": false}})
+        );
+    }
+
     #[test]
     fn quotes_windows_arguments() {
         assert_eq!(quote("C:\\test dir\\"), "\"C:\\test dir\\\\\"");

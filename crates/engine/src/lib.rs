@@ -2,6 +2,7 @@
 mod diagnostics;
 mod dispatch;
 mod probe;
+mod script_dispatch;
 mod terminal;
 use std::{
     cell::{Cell, RefCell},
@@ -12,7 +13,8 @@ use windows::{
     core::*,
     Win32::{
         Foundation::{
-            CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_NOTIMPL, E_POINTER,
+            CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_FAIL, E_INVALIDARG, E_NOTIMPL,
+            E_POINTER,
         },
         System::{Com::*, Diagnostics::Debug::ActiveScript::*, Variant::VARIANT},
     },
@@ -29,6 +31,7 @@ struct Engine {
     started: Cell<bool>,
     stop: AtomicBool,
     trace: diagnostics::Trace,
+    globals: IDispatch,
 }
 impl Engine {
     fn new() -> Self {
@@ -42,6 +45,7 @@ impl Engine {
             started: Cell::new(false),
             stop: AtomicBool::new(false),
             trace,
+            globals: script_dispatch::ScriptGlobals.into(),
         }
     }
 }
@@ -53,7 +57,10 @@ impl Drop for Engine {
 }
 impl Engine_Impl {
     fn run(&self) -> Result<()> {
-        if self.started.get() || self.code.borrow().trim().is_empty() {
+        if self.started.get()
+            || self.stop.load(Ordering::Relaxed)
+            || self.code.borrow().trim().is_empty()
+        {
             return Ok(());
         }
         self.started.set(true);
@@ -84,10 +91,16 @@ impl Engine_Impl {
             unsafe {
                 site.OnEnterScript()?;
             }
-            let result = probe::run(&site, &metadata);
+            let engine: IActiveScript = self.to_interface();
+            let result = probe::run(&site, &metadata, &engine);
             unsafe {
-                let _ = site.OnLeaveScript();
-                let _ = site.OnScriptTerminate(std::ptr::null(), std::ptr::null());
+                let _ = self
+                    .trace
+                    .checked("host.leave_script", site.OnLeaveScript());
+                let _ = self.trace.checked(
+                    "host.terminate_script",
+                    site.OnScriptTerminate(std::ptr::null(), std::ptr::null()),
+                );
             }
             return result.map_err(|_| {
                 Error::new(
@@ -109,20 +122,30 @@ impl Engine_Impl {
         }
         self.trace.event("terminal.start", "starting");
         let result = terminal::run(&site, &self.stop, &self.trace);
+        // Classify failures before calling the host's teardown callbacks.
+        let result = finish_terminal_run(result, &self.trace);
         unsafe {
-            let _ = site.OnLeaveScript();
-            let _ = site.OnScriptTerminate(std::ptr::null(), std::ptr::null());
+            let _ = self
+                .trace
+                .checked("host.leave_script", site.OnLeaveScript());
+            let _ = self.trace.checked(
+                "host.terminate_script",
+                site.OnScriptTerminate(std::ptr::null(), std::ptr::null()),
+            );
         }
-        if let Err(e) = result {
-            self.trace.event("terminal.run", &format!("failed: {e:#}"));
-            return Err(Error::new(
-                E_FAIL,
-                "SecureCRT Bridge stopped; see diagnostics.log",
-            ));
-        }
+        result?;
         self.trace.event("engine.complete", "finished");
         Ok(())
     }
+}
+fn finish_terminal_run(result: anyhow::Result<()>, trace: &diagnostics::Trace) -> Result<()> {
+    result.map_err(|error| {
+        trace.event(
+            "terminal.run",
+            &format!("failed: {}", diagnostics::summary(&error)),
+        );
+        Error::new(E_FAIL, "SecureCRT Bridge stopped; see diagnostics.log")
+    })
 }
 unsafe fn run_previous(
     site: &IActiveScriptSite,
@@ -183,10 +206,10 @@ unsafe fn run_previous(
         trace.checked(
             "previous.parse_text",
             parsed.map_err(|e| {
-                Error::new(
-                    e.code(),
-                    format!("Previous script parse failed: {e}{}", exception.detail()),
-                )
+                let code = e.code();
+                let failure = exception.failure("ParseScriptText", e);
+                trace.event("previous.parse_text", &failure.to_string());
+                Error::new(code, "Previous script parse failed")
             }),
         )?;
         trace.checked(
@@ -216,9 +239,12 @@ impl IActiveScript_Impl for Engine_Impl {
         }
     }
     fn SetScriptState(&self, state: SCRIPTSTATE) -> Result<()> {
+        self.state.set(state);
+        if state == SCRIPTSTATE_CLOSED || state == SCRIPTSTATE_DISCONNECTED {
+            self.stop.store(true, Ordering::Relaxed);
+        }
         self.trace
             .event("engine.state", &format!("state={}", state.0));
-        self.state.set(state);
         // Host callbacks may re-enter Close; do not retain a RefCell borrow.
         let site = self.site.borrow().clone();
         if let Some(site) = site {
@@ -229,8 +255,6 @@ impl IActiveScript_Impl for Engine_Impl {
         }
         if state == SCRIPTSTATE_CONNECTED || state == SCRIPTSTATE_STARTED {
             self.run()?;
-        } else if state == SCRIPTSTATE_CLOSED || state == SCRIPTSTATE_DISCONNECTED {
-            self.stop.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -238,8 +262,8 @@ impl IActiveScript_Impl for Engine_Impl {
         Ok(self.state.get())
     }
     fn Close(&self) -> Result<()> {
-        self.trace.event("engine.close", "host requested close");
         self.stop.store(true, Ordering::Relaxed);
+        self.trace.event("engine.close", "host requested close");
         self.state.set(SCRIPTSTATE_CLOSED);
         self.site.borrow_mut().take();
         Ok(())
@@ -250,8 +274,14 @@ impl IActiveScript_Impl for Engine_Impl {
     fn AddTypeLib(&self, _: *const GUID, _: u32, _: u32, _: u32) -> Result<()> {
         Ok(())
     }
-    fn GetScriptDispatch(&self, _: &PCWSTR) -> Result<IDispatch> {
-        Err(E_NOTIMPL.into())
+    fn GetScriptDispatch(&self, name: &PCWSTR) -> Result<IDispatch> {
+        self.trace.event("engine.get_script_dispatch", "requested");
+        if !name.is_null() && unsafe { *name.0 } != 0 {
+            return self
+                .trace
+                .checked("engine.get_script_dispatch", Err(E_INVALIDARG.into()));
+        }
+        Ok(self.globals.clone())
     }
     fn GetCurrentScriptThreadID(&self) -> Result<u32> {
         Ok(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() })
@@ -269,9 +299,10 @@ impl IActiveScript_Impl for Engine_Impl {
         )
     }
     fn InterruptScriptThread(&self, _: u32, _: *const EXCEPINFO, _: u32) -> Result<()> {
+        // This callback can arrive on another thread; signal before diagnostic I/O.
+        self.stop.store(true, Ordering::Relaxed);
         self.trace
             .event("engine.interrupt", "host requested cancellation");
-        self.stop.store(true, Ordering::Relaxed);
         Ok(())
     }
     fn Clone(&self) -> Result<IActiveScript> {
@@ -355,7 +386,10 @@ impl IClassFactory_Impl for Factory_Impl {
         let engine: IActiveScript = Engine::new().into();
         let result = unsafe { engine.query(iid, out).ok() };
         if let Err(error) = &result {
-            diagnostics::write(&format!("stage=factory.create_interface failed: {error:#}"));
+            diagnostics::write(&format!(
+                "stage=factory.create_interface failed: HRESULT=0x{:08X}",
+                error.code().0
+            ));
         }
         result
     }
@@ -363,11 +397,16 @@ impl IClassFactory_Impl for Factory_Impl {
         if lock.as_bool() {
             LOCKS.fetch_add(1, Ordering::SeqCst);
         } else {
-            let _ = LOCKS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
+            let _ = LOCKS.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
         }
         Ok(())
     }
 }
+/// Returns a class factory for the requested COM interface.
+///
+/// # Safety
+/// Non-null class and interface IDs must point to readable GUIDs. A non-null
+/// output pointer must reference writable storage for one interface pointer.
 #[no_mangle]
 pub unsafe extern "system" fn DllGetClassObject(
     clsid: *const GUID,
@@ -495,5 +534,103 @@ mod tests {
             assert!(duplicate.message().contains("Only one entry descriptor"));
             engine.Close().unwrap();
         }
+    }
+
+    #[test]
+    fn host_can_obtain_global_dispatch_without_exporting_host_members() {
+        unsafe {
+            let engine: IActiveScript = Engine::new().into();
+            let parser: IActiveScriptParse64 = engine.cast().unwrap();
+            parser.InitNew().unwrap();
+            let globals = engine.GetScriptDispatch(PCWSTR::null()).unwrap();
+            let again = engine.GetScriptDispatch(w!("")).unwrap();
+            assert_eq!(
+                globals.cast::<IUnknown>().unwrap(),
+                again.cast::<IUnknown>().unwrap()
+            );
+            assert_eq!(globals.GetTypeInfoCount().unwrap(), 0);
+            assert_eq!(
+                globals.GetTypeInfo(0, 0).err().unwrap().code(),
+                windows::Win32::Foundation::DISP_E_BADINDEX
+            );
+            let names = [w!("Main"), w!("crt"), w!("Send")];
+            let mut ids = [0; 3];
+            assert_eq!(
+                globals
+                    .GetIDsOfNames(&GUID::zeroed(), names.as_ptr(), 3, 0, ids.as_mut_ptr())
+                    .unwrap_err()
+                    .code(),
+                windows::Win32::Foundation::DISP_E_UNKNOWNNAME
+            );
+            assert_eq!(ids, [-1; 3]);
+            assert_eq!(
+                globals
+                    .Invoke(
+                        1,
+                        &GUID::zeroed(),
+                        0,
+                        DISPATCH_METHOD,
+                        &DISPPARAMS::default(),
+                        None,
+                        None,
+                        None
+                    )
+                    .unwrap_err()
+                    .code(),
+                windows::Win32::Foundation::DISP_E_MEMBERNOTFOUND
+            );
+            assert_eq!(
+                engine
+                    .GetScriptDispatch(w!("unknown"))
+                    .err()
+                    .unwrap()
+                    .code(),
+                E_INVALIDARG
+            );
+            engine.Close().unwrap();
+            // A host-held reference remains valid after the engine is released.
+            drop(again);
+            drop(parser);
+            drop(engine);
+            assert_eq!(globals.GetTypeInfoCount().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn cleanup_cannot_turn_a_failure_into_cancellation() {
+        let trace = diagnostics::Trace::new();
+        let stop = AtomicBool::new(false);
+        let failure = terminal::finish_run(
+            Err(anyhow::anyhow!("Connected failed")),
+            &stop,
+            || Ok(true),
+            &trace,
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            finish_terminal_run(failure, &trace).unwrap_err().code(),
+            E_FAIL
+        );
+        assert!(finish_terminal_run(Ok(()), &trace).is_ok());
+    }
+
+    #[test]
+    fn diagnostics_exclude_untrusted_error_text_on_failure_and_cancellation() {
+        let trace = diagnostics::Trace::new();
+        let secret = "PRIVATE_ERROR_FIXTURE";
+        for cancelled in [true, false] {
+            let error =
+                anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::NotFound, secret))
+                    .context(format!("Read {secret}"));
+            let outcome =
+                terminal::finish_run(Err(error), &AtomicBool::new(cancelled), || Ok(true), &trace);
+            let result = finish_terminal_run(outcome, &trace);
+            assert_eq!(result.is_ok(), cancelled);
+        }
+        let _: Result<()> = trace.checked("test.com", Err(Error::new(E_FAIL, secret)));
+        let log = diagnostics::read();
+        assert!(!log.contains(secret));
+        assert!(log.contains("I/O NotFound"));
+        assert!(log.contains("stage=test.com failed: HRESULT=0x80004005"));
     }
 }

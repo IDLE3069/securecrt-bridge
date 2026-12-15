@@ -1,4 +1,3 @@
-; Uses the same NSIS / Modern UI 2 toolchain as ../shishi/installer/setup.nsi.
 Unicode true
 !include "MUI2.nsh"
 !include "nsDialogs.nsh"

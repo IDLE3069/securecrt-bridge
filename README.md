@@ -17,7 +17,7 @@
 
 ## 下载与安装
 
-安装包名为 `SecureCRTBridge-0.1.12-Setup.exe`；公开发布的版本可在 [Releases](https://github.com/IDLE3069/securecrt-bridge/releases) 查看。安装器允许安装所选新版或旧版，不以卸载信息中的 `DisplayVersion` 阻止安装；已发布的旧安装包仍使用其原有检查逻辑。
+从 [Releases](https://github.com/IDLE3069/securecrt-bridge/releases) 下载 `SecureCRTBridge-0.1.17-Setup.exe`。升级前请关闭 SecureCRT。若有程序文件被占用，安装器会在替换前停止并指出文件位置。关闭相关程序后再试。
 
 1. 关闭 SecureCRT。
 2. 双击安装包，按“下一步”选择桥接程序的 **安装目录**，再确认 **SecureCRT 程序** 和 **配置目录**。配置目录应包含 `Sessions/Default.ini`。
@@ -25,7 +25,7 @@
 4. 点击“安装”，查看进度和详细日志，成功后点击“完成”。
 5. 像平常一样从堡垒机连接 SSH，或打开 SecureCRT 会话。
 
-要求：**Windows x64、SecureCRT x64**。已在 SecureCRT 9.7.1 上验证。产品由 Rust 编译，安装 EXE 内置接入 DLL，无需另装 Python、Node 或 Rust。SecureCRT 本身不包含在安装包中。
+要求：**Windows 10 及以上（x64）、SecureCRT x64**。产品由 Rust 编译，安装 EXE 内置接入 DLL，无需另装 Python、Node 或 Rust。SecureCRT 本身不包含在安装包中。
 
 桥接程序默认安装到 `%LOCALAPPDATA%\Programs\SecureCRTBridge`，可浏览修改；升级沿用旧版位置。数据与备份位于 `%USERPROFILE%\AppData\Local\SecureCRTBridge`。注册与启动项属于当前用户，安装目录需要当前用户有写权限，不会自动提升权限。
 
@@ -68,13 +68,13 @@ $scb = Join-Path $install.install_dir 'securecrt-bridge.exe'
 
 ### 本机错误日志
 
-运行记录位于 `%LOCALAPPDATA%\SecureCRTBridge\diagnostics.log`，上一段记录保留为 `diagnostics.log.1`。0.1.10 起，记录包含毫秒时间戳、进程、版本、引擎标识及执行阶段；终端注册与命令异常还带有 actor／请求标识。排查脚本解析失败时可检查 `entry.*` 和 `previous.*` 阶段；COM 调用异常会保留宿主提供的错误描述。
+引擎日志写入 `%LOCALAPPDATA%\SecureCRTBridge\diagnostics.log`，轮转时保留上一份 `diagnostics.log.1`。日志会记录运行阶段、重试次数和已知错误码。宿主异常原文、本机路径、请求标识和终端内容不会写入这些日志。
 
-若 Windows 在 DLL 加载前就拒绝创建引擎，插件无法写入启动日志，仍需结合 `doctor` 的注册信息和 SecureCRT 弹窗排查。日志可能含宿主异常描述及本机路径，对外分享前请检查内容。
+隔离诊断程序的 `summary.json` 和控制台摘要只输出已知状态、计数和耗时。报告目录只在本机窗口显示。提交问题前请检查摘要，勿上传整个诊断目录、旧日志、安装记录、`doctor` 输出或 `connection.json`。
 
 ### AI 客户端与审批
 
-安装器检查当前用户的配置目录、指定环境变量和 PATH 中的客户端入口；仅做路径探测，不启动 Agent、不读取登录凭据。检测到的客户端默认勾选，历史安装目录也会保留在列表中。未检测到的客户端不默认创建目录，但可以手动勾选。
+安装器检查当前用户的配置目录、指定环境变量和 PATH 中的客户端入口；仅做路径探测，不启动 Agent、不读取登录凭据。首次安装时检测到的客户端默认勾选；升级保留上次选择，包括全部取消，历史安装目录也会保留在列表中。未检测到的客户端不默认创建目录，但可以手动勾选。
 
 | 客户端 | 默认 Skill 文件 |
 |---|---|
@@ -141,6 +141,10 @@ assets/skill    AI 使用说明
 - 现有内置 Python 或不支持的登录脚本会跳过，保留原设置。ActiveX 脚本串联已实现，但尚未覆盖第三方脚本实测。显式 `/SCRIPT` 启动参数会覆盖默认登录钩子。
 - 安装器不会绕过堡垒机认证、SecureCRT 许可或 AI 所在环境的权限限制。
 
+显式“退出服务”会保存停止状态，登录脚本在当前宿主调用返回后结束，不再自行发现或重启服务。恢复时运行`securecrt-bridge.exe start`，再重新连接需要接入的标签页。新登录和Windows登录启动项都不会自行删除停止状态；暂停设置与停止状态分开保存。
+
+运行异常先记录到`diagnostics.log`，在原标签页内自动恢复，最多重试三次；恢复成功后清零连续失败计数。通信暂时超时不会立即弹窗。恢复保留会话标识和待上报结果，已经发送的SSH命令不会重发；服务重启后仍有命令状态未确认时，接入会停止并提示核对。关闭标签页、取消脚本或主动退出服务会直接结束恢复。
+
 ## 构建与测试
 
 推荐 Windows x64 Rust MSVC 工具链及 Visual Studio C++ Build Tools：
@@ -151,12 +155,25 @@ assets/skill    AI 使用说明
 .\package.ps1 -NsisPath 'C:\Tools\NSIS\makensis.exe'
 ```
 
-先构建 DLL 和会话控制台，再内嵌进桥接 EXE；`package.ps1` 使用现有 NSIS 3 编译器生成 `dist/SecureCRTBridge-版本-Setup.exe`。可复用其他项目（如 shishi）的编译器，无需重复安装。使用锁定依赖；已有缓存可加 `-Offline`。MSVC 和 GNU 均静态链接 CRT。
+先构建DLL和会话控制台，再内嵌进桥接EXE。`package.ps1`使用NSIS 3编译器生成`dist/SecureCRTBridge-版本-Setup.exe`和对应的SHA256校验文件。构建使用锁定依赖，已有缓存可加 `-Offline`。设置 `CARGO_TARGET_DIR` 后，构建和打包使用同一目录，相对路径以项目根目录为准。MSVC和GNU均静态链接CRT。
 
 GNU 工具链需要 MinGW 的 `windres`、`dlltool`、`as` 与链接器。非标准路径可传 `-ToolchainRoot <Rust工具链目录> -BinutilsDirectory <MinGW的bin目录>`。这些工具仅用于开发，不是用户运行依赖。
 
-自动测试覆盖认证 HTTP、分段网络请求、租约隔离、重复派发防护、超时保留、配置选择性恢复、COM 生命周期及延时输出。真实会话验证与安装器验证范围见 [验证记录](docs/VALIDATION.md)。
+Linux交叉编译使用同一套Rust源码和NSIS脚本：
+
+```bash
+# 首次准备依赖缓存时联网执行；安装Rust的x86_64-pc-windows-gnu目标、MinGW-w64、NSIS后：
+cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --target x86_64-pc-windows-gnu
+./build-linux.sh test
+./build-linux.sh package
+```
+
+脚本全程使用`--locked --offline`。`test`实际运行本机核心测试，并编译链接完整Windows测试程序；它不会在Linux上执行Windows测试。`package`先构建DLL和控制台，再嵌入主程序，生成`dist/SecureCRTBridge-版本-Setup.exe`和SHA-256校验文件。GNU目标支持交叉编译，参见[Rust目标文档](https://doc.rust-lang.org/rustc/platform-support/windows-gnu.html)。Windows上的COM加载、SecureCRT交互、安装升级和托盘行为仍须按[验证说明](docs/VALIDATION.md)验收。
+
+服务监听使用阻塞接收，启动、退出和安装窗口采用系统事件或窗口消息。保留的200ms宿主`Sleep`用于在现有驻留脚本协议中处理SecureCRT消息和任务领取；CLI的150ms查询只等待当前请求结果，`--async`可直接返回请求ID。它们不重发命令。单次文件替换失败会立即报告。若结果回执丢失，恢复时仅重报原结果。空闲显示保持异步，采集时恢复同步读取；参见[SecureCRT脚本说明](https://www.vandyke.com/support/securecrt/scripting_faq.html)。
+
+自动测试覆盖认证 HTTP、分段网络请求、租约隔离、重复派发防护、超时保留、配置选择性恢复、COM 生命周期及延时输出。自动测试的步骤和适用范围见 [验证说明](docs/VALIDATION.md)。
 
 ## 许可
 
-Copyright (c) 2026 IDLE。本项目采用 [GNU Affero General Public License v3.0（AGPL-3.0-only）](LICENSE) 开源协议。本项目与 VanDyke Software、齐治均无隶属关系，不分发 SecureCRT 或堡垒机客户端。依赖说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+Copyright (c) 2026 IDLE。本项目采用 [GNU Affero General Public License v3.0（AGPL-3.0-only）](LICENSE) 开源协议。本项目与 VanDyke Software 及堡垒机客户端厂商均无隶属关系，不分发 SecureCRT 或堡垒机客户端。依赖说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
